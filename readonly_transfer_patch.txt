@@ -1,0 +1,55 @@
+
+# 数据传送软件 (带多选和Cron定时).py 修改补丁
+
+# 1. 在文件顶部导入部分添加:
+try:
+    from readonly_transfer_integration import add_readonly_transfer_to_main_app, ReadOnlyTransferDialog
+    READONLY_TRANSFER_AVAILABLE = True
+except ImportError:
+    READONLY_TRANSFER_AVAILABLE = False
+
+# 2. 在 MainWindow 类的 __init__ 方法末尾添加:
+# 集成只读传送功能
+if READONLY_TRANSFER_AVAILABLE:
+    try:
+        # 添加菜单项
+        self.add_readonly_transfer_menu()
+        
+        # 添加工具栏按钮
+        readonly_action = self.toolBar.addAction("只读传送")
+        readonly_action.setStatusTip("使用只读模式传送文件，不修改源数据")
+        readonly_action.triggered.connect(self.show_readonly_transfer_dialog)
+        
+        self.log("只读传送功能已成功集成")
+        self.statusBar().showMessage("只读传送功能已启用 - 工具 > 只读传送", 5000)
+    except Exception as e:
+        self.log(f"只读传送功能集成失败: {e}")
+else:
+    self.log("只读传送功能模块未找到")
+
+# 3. 在 MainWindow 类中添加以下方法:
+
+def add_readonly_transfer_menu(self):
+    """添加只读传送菜单"""
+    # 在工具菜单中添加只读传送选项
+    tools_menu = None
+    for action in self.menuBar().actions():
+        if action.text() == "工具":
+            tools_menu = action.menu()
+            break
+    
+    if not tools_menu:
+        tools_menu = self.menuBar().addMenu("工具")
+    
+    # 添加只读传送动作
+    readonly_action = tools_menu.addAction("只读传送 (不修改源数据)")
+    readonly_action.triggered.connect(self.show_readonly_transfer_dialog)
+    readonly_action.setStatusTip("使用只读模式传送文件，不修改源数据")
+
+def show_readonly_transfer_dialog(self):
+    """显示只读传送对话框"""
+    try:
+        dialog = ReadOnlyTransferDialog(self)
+        dialog.exec_()
+    except Exception as e:
+        QMessageBox.critical(self, "错误", f"无法打开只读传送对话框: {e}")
