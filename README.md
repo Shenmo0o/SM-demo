@@ -23,7 +23,7 @@
 
 ## 技术栈
 
-- Python 3.7+
+- Python 3.7.9（全面适配 Win7，目标部署多为 Win7）
 - PyQt5 - GUI框架
 - APScheduler - 任务调度
 - SQLite - 数据库
@@ -33,7 +33,7 @@
 
 ### 环境要求
 
-- Python 3.7 或更高版本
+- Python 3.7.9（全面适配 Win7，目标部署多为 Win7）
 - Windows 7/10/11
 
 ### 安装步骤

@@ -1,7 +1,18 @@
 @echo off
+REM File must be ASCII/ANSI. Window stays open at :end (pause).
 setlocal enabledelayedexpansion
-chcp 65001 >nul
-title Win7 Packaging Tool
+set BUILD_RESULT=0
+REM Get script dir and strip trailing \ and " so path is safe for cd/pushd
+set "SCRIPT_DIR=%~dp0"
+:strip_script_dir
+if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%" & goto strip_script_dir
+if "%SCRIPT_DIR:~-1%"=="""" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%" & goto strip_script_dir
+pushd "%SCRIPT_DIR%"
+if errorlevel 1 (
+    echo [ERROR] Cannot change to script directory: %SCRIPT_DIR%
+    goto :end
+)
+title Win7 Pack - window stays on error
 color 0E
 
 echo.
@@ -65,8 +76,8 @@ if !PYTHON_FOUND! equ 0 (
     echo Please install Python 3.7.9
     echo Download: https://www.python.org/downloads/release/python-379/
     echo.
-    pause
-    exit /b 1
+    set BUILD_RESULT=1
+    goto :end
 )
 echo.
 
@@ -78,8 +89,8 @@ if !errorlevel! neq 0 (
     %PYTHON_CMD% -m pip install pyinstaller
     if !errorlevel! neq 0 (
         echo ERROR: PyInstaller installation failed
-        pause
-        exit /b 1
+        set BUILD_RESULT=1
+        goto :end
     )
 )
 echo [OK] PyInstaller ready
@@ -87,22 +98,27 @@ echo.
 
 REM Check dependencies
 echo Step 3/5: Check dependencies
-%PYTHON_CMD% -c "import PyQt5; import apscheduler; import pandas; import numpy" >nul 2>&1
+%PYTHON_CMD% -c "import PyQt5; import apscheduler; import pandas; import numpy; import dateutil" >nul 2>&1
 if !errorlevel! neq 0 (
     echo INFO: Some dependencies not installed, installing...
     %PYTHON_CMD% -m pip install -r requirements.txt
     if !errorlevel! neq 0 (
-        echo WARNING: Some dependencies installation failed, but will continue
+        echo.
+        echo [ERROR] Dependencies installation failed. Check error above.
+        echo [TIP] Try: pip install -r requirements-pinned.txt
+        set BUILD_RESULT=1
+        goto :end
     )
 )
 echo [OK] Dependencies check completed
 echo.
 
-REM Clean old build files
+REM Clean old build files. Close the app exe in dist first to avoid "Access denied".
 echo Step 4/5: Clean old build files
+echo INFO: If you get "Access denied", close the app exe in dist folder then run this script again.
 if exist "dist" rmdir /s /q "dist"
 if exist "build" rmdir /s /q "build"
-if exist "数据传送软件.spec" del /q "数据传送软件.spec"
+for %%f in (*.spec) do if /i not "%%~nxf"=="build_exe.spec" del /q "%%f" 2>nul
 echo [OK] Cleanup completed
 echo.
 
@@ -119,19 +135,18 @@ set BUILD_RESULT=!errorlevel!
 if !BUILD_RESULT! neq 0 (
     echo.
     echo ========================================
-    echo   Packaging Failed
+    echo   Packaging Failed - Scroll up to see error
     echo ========================================
     echo.
-    echo Please check the error messages above
-    pause
-    exit /b 1
+    set BUILD_RESULT=1
+    goto :end
 ) else (
     echo.
     echo ========================================
     echo   Packaging Successful
     echo ========================================
     echo.
-    echo [OK] Executable location: dist\数据传送软件.exe
+    echo [OK] Executable location: dist\ (see build_exe.spec for exe name)
     echo.
     echo Win7 Compatibility Notes:
     echo   - Packaged with Python 3.7, fully compatible with Win7
@@ -139,7 +154,7 @@ if !BUILD_RESULT! neq 0 (
     echo   - Supports Win7 SP1 and systems without SP1
     echo.
     echo Deployment Instructions:
-    echo   1. Copy dist\数据传送软件.exe to Win7 computers
+    echo   1. Copy the exe from dist folder to Win7 computers
     echo   2. No need to install Python or any dependencies
     echo   3. No need to install system updates KB2999226
     echo   4. Database and config files will be created on first run
@@ -156,8 +171,13 @@ if !BUILD_RESULT! neq 0 (
     )
 )
 
+:end
 echo.
-pause
+echo ========================================
+echo   Press any key to close this window...
+echo ========================================
+pause >nul
+exit /b %BUILD_RESULT%
 
 
 

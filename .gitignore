@@ -37,6 +37,8 @@ env/
 # 数据库文件
 *.db
 *.db-journal
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
 data_transfer*.db
@@ -70,10 +72,12 @@ check_*.py
 fix_*.py
 update_*.py
 
-# 打包文件
+# 打包产物（PyInstaller 输出目录；spec 需入库见下方否定规则）
 *.zip
 *.exe
 *.spec
+!build_exe.spec
+!build_exe_32_onedir.spec
 build/
 dist/
 *.pkg
@@ -114,3 +118,13 @@ pyz_extracted/
 !CHANGELOG.md
 !源代码验证报告.md
 !恢复源代码说明.md
+!管理密钥说明.md
+
+# 勿提交：发布包、密钥、重复/备份源码、大依赖目录
+发布包*/
+issuer_authorization_master.secret
+backup_python/
+redist/
+5.15.0
+5.15.0/
+数据传送软件 (带多选和Cron定定时).py
