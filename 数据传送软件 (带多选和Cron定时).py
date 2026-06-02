@@ -57,7 +57,7 @@ from PyQt5.QtWidgets import (
     QInputDialog, QSpinBox, QTextBrowser, QToolBar, QStatusBar,
     QFrame, QListWidget, QListWidgetItem, QStackedWidget, QRadioButton,
     QSystemTrayIcon, QStyle, QToolButton,
-    QDialogButtonBox, QScrollArea
+    QDialogButtonBox, QScrollArea, QButtonGroup, QGridLayout
 )
 from PyQt5.QtPrintSupport import QPrinter, QPrintDialog
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal, QDate, QTime, QSize, QObject, QEvent, QAbstractTableModel, QModelIndex, QSortFilterProxyModel
@@ -117,6 +117,86 @@ UI_LOG_FLUSH_INTERVAL_MS = 200           # UI 日志刷新节流（批量写入�
 REALTIME_SEEN_MAX_KEYS_PER_TASK = 20000  # 实时监控：去重集合上限（超出则清空，避免内存越跑越大）
 REALTIME_PENDING_MAX_FILES_PER_TASK = 5000  # 实时监控：待传队列上限（超出丢弃最旧）
 
+# 传送性能默认值（可在设置中调整）
+DEFAULT_TRANSFER_COPY_BUFFER_KB = 1024
+DEFAULT_TRANSFER_PROGRESS_EMIT_MS = 300
+DEFAULT_TRANSFER_PARALLEL_FILES = 1
+
+# 传送性能快捷档位（设置页：小/中/大文件场景预设）
+SETTINGS_TRANSFER_PERF_PRESET = "transfer_perf_preset"
+TRANSFER_PERF_PRESET_KEYS = (
+    "max_concurrent_tasks",
+    "transfer_copy_buffer_kb",
+    "transfer_progress_emit_ms",
+    "transfer_parallel_files",
+    "realtime_stable_seconds",
+)
+TRANSFER_PERF_PRESETS = {
+    "small": {
+        "title": "小文件优先",
+        "hint": "适合 Y:\\ 上大量 PDF、几百 KB 级文件；并行略高，关闭稳定等待。",
+        "max_concurrent_tasks": 1,
+        "transfer_copy_buffer_kb": 512,
+        "transfer_progress_emit_ms": 300,
+        "transfer_parallel_files": 2,
+        "realtime_stable_seconds": 0,
+    },
+    "medium": {
+        "title": "中文件均衡",
+        "hint": "适合约 1～50 MB 文件；并行与块大小均衡。",
+        "max_concurrent_tasks": 1,
+        "transfer_copy_buffer_kb": 1024,
+        "transfer_progress_emit_ms": 300,
+        "transfer_parallel_files": 2,
+        "realtime_stable_seconds": 0,
+    },
+    "large": {
+        "title": "大文件优先",
+        "hint": "适合 >50 MB、单文件为主；降低并行、加大复制块。",
+        "max_concurrent_tasks": 1,
+        "transfer_copy_buffer_kb": 2048,
+        "transfer_progress_emit_ms": 500,
+        "transfer_parallel_files": 1,
+        "realtime_stable_seconds": 0,
+    },
+}
+
+
+def _detect_transfer_perf_preset(values):
+    """根据当前数值匹配 small/medium/large，否则为 custom。"""
+    for pid in ("small", "medium", "large"):
+        preset = TRANSFER_PERF_PRESETS[pid]
+        if all(int(values.get(k, -1)) == int(preset[k]) for k in TRANSFER_PERF_PRESET_KEYS):
+            return pid
+    return "custom"
+
+
+def _set_group_layout_visible(layout, visible):
+    """折叠 GroupBox 时隐藏/显示内部控件。"""
+    if layout is None:
+        return
+    for i in range(layout.count()):
+        item = layout.itemAt(i)
+        w = item.widget()
+        if w is not None:
+            w.setVisible(visible)
+        else:
+            sub = item.layout()
+            if sub is not None:
+                _set_group_layout_visible(sub, visible)
+
+
+_SETTINGS_HINT_STYLE = "QLabel { color: #666; font-size: 12px; }"
+_SETTINGS_SUMMARY_STYLE = (
+    "QLabel { background-color: #eef6ff; border: 1px solid #c8ddf5;"
+    " border-radius: 4px; padding: 8px 10px; color: #1a1a1a; }"
+)
+
+# 数据库类扩展名：不能仅凭「大小相同」视为源与目标一致（Access 等常出现同大小不同内容）
+DATABASE_FILE_EXTENSIONS = (".mdb", ".accdb", ".mdw", ".ldb")
+# 映射盘/SMB 修改时间比对容差（秒）
+MTIME_COMPARE_TOLERANCE_SEC = 2.0
+
 # transfer_progress 长期稳定清理策略（按你的确认：只清理 completed 旧记录，并视情况 VACUUM）
 TRANSFER_PROGRESS_CLEANUP_COMPLETED_DAYS_DEFAULT = 14
 TRANSFER_PROGRESS_CLEANUP_INTERVAL_HOURS_DEFAULT = 24
@@ -147,22 +227,59 @@ def _get_cached_setting_int(key: str, default: int, ttl_sec: float = 5.0) -> int
     except Exception:
         return int(default)
 
-# 数据库名称
-db_name = 'data_transfer.db'
+# 数据库 schema 版本（升级迁移时递增；日常启动匹配则跳过重 DDL）
+DB_SCHEMA_VERSION = "2"
+SETTINGS_DB_SCHEMA_VERSION = "db_schema_version"
 
-# SQLite：统一 busy 等待（毫秒），降低多线程/多连接时 database is locked
-_SQLITE_BUSY_TIMEOUT_MS = 5000
+# SQLite：busy 等待 + 全局写锁（多任务/并行传文件时避免 database is locked）
+_SQLITE_BUSY_TIMEOUT_MS = 30000
+_SQLITE_WRITE_LOCK = threading.RLock()
+_INIT_DB_MAX_RETRIES = 10
+_INIT_DB_RETRY_DELAY_SEC = 1.0
 
 
-def connect_db(timeout=5.0):
-    """统一 SQLite 连接：每连接设置 busy_timeout / foreign_keys，长期运行更稳。"""
-    conn = sqlite3.connect(db_name, timeout=float(timeout))
+def _app_base_dir():
+    """程序根目录：打包后为 exe 所在目录，开发时为脚本目录。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _get_db_path():
+    """数据库固定与 exe 同目录，避免计划任务 cwd 为 System32 时使用错误路径。"""
+    return os.path.join(_app_base_dir(), "data_transfer.db")
+
+
+def _bootstrap_app_environment():
+    """进程启动时将工作目录切到程序目录。"""
+    try:
+        base = _app_base_dir()
+        if base and os.path.isdir(base):
+            os.chdir(base)
+    except Exception as exc:
+        logger.warning("bootstrap chdir failed: %s", exc)
+
+
+def connect_db(timeout=30.0):
+    """统一 SQLite 连接：WAL + busy_timeout + foreign_keys；check_same_thread=False 供线程池写进度。"""
+    conn = sqlite3.connect(
+        _get_db_path(),
+        timeout=float(timeout),
+        check_same_thread=False,
+    )
     try:
         conn.execute("PRAGMA busy_timeout=%d" % int(_SQLITE_BUSY_TIMEOUT_MS))
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
     except Exception:
         pass
     return conn
+
+
+def sqlite_write_lock():
+    """全局 SQLite 写锁：TransferWorker 并行传文件、写进度、写历史共用。"""
+    return _SQLITE_WRITE_LOCK
 
 
 # 是否启用 data_transfer_app.log（默认关闭；需要时在“设置→其他设置”开启）
@@ -180,12 +297,6 @@ MGMT_SECRET_FILENAMES = (
     "management_key_secret.bin",
     "management_key_secret.txt",
 )
-
-
-def _app_base_dir():
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.abspath(__file__))
 
 
 def _management_secret_paths():
@@ -378,6 +489,8 @@ _RECENT_LOG_DEDUP_WINDOW_SEC = 2.0
 _recent_transfer_logs = {}
 
 _single_instance_lock_fp = None
+_watchdog_instance_lock_fp = None
+
 
 def _get_heartbeat_path():
     return os.path.join(tempfile.gettempdir(), "data_transfer_app.heartbeat")
@@ -400,27 +513,85 @@ def _is_heartbeat_stale(max_age_sec=90):
     except Exception:
         return True
 
-def _acquire_single_instance_lock():
-    """尽量避免多开：获取锁失败则视为已有实例在运行。"""
-    global _single_instance_lock_fp
+def _acquire_file_lock(lock_filename: str, global_holder_name: str):
+    """Windows 文件锁单实例；失败返回 False（不允许多开）。"""
     if sys.platform != "win32":
         return True
     try:
         import msvcrt
-        lock_path = os.path.join(tempfile.gettempdir(), "data_transfer_app.lock")
+
+        lock_path = os.path.join(tempfile.gettempdir(), lock_filename)
         fp = open(lock_path, "a+", encoding="utf-8")
         try:
             msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
             fp.close()
-            logger.warning("single-instance: lock busy (another instance likely running)")
+            logger.warning("%s: lock busy (another instance likely running)", lock_filename)
             return False
-        _single_instance_lock_fp = fp
+        globals()[global_holder_name] = fp
         return True
     except Exception as e:
-        # 取锁异常时，为稳定起见不阻止启动；但必须留痕（多开可能导致数据库锁/损坏风险上升）
-        logger.warning("single-instance: lock unavailable (%s); allowing start (multi-instance risk)", e)
-        return True
+        logger.warning("%s: lock unavailable (%s); refusing start", lock_filename, e)
+        return False
+
+
+def _acquire_single_instance_lock():
+    """主程序 GUI 单实例。"""
+    return _acquire_file_lock("data_transfer_app.lock", "_single_instance_lock_fp")
+
+
+def _acquire_watchdog_instance_lock():
+    """看门狗进程单实例（与主程序分离，避免多个看门狗同时拉主程序）。"""
+    return _acquire_file_lock("data_transfer_watchdog.lock", "_watchdog_instance_lock_fp")
+
+
+def _wrap_schtasks_tr_for_app_dir(tr: str) -> str:
+    """计划任务默认 cwd 常为 System32；用 cmd 先 cd 到 exe 目录再启动。"""
+    base = _app_base_dir()
+    tr = (tr or "").strip()
+    return 'cmd.exe /c "cd /d \\"{}\\" && {}"'.format(base, tr)
+
+
+# 注册表 Run 与 schtasks 任务名（与 DataTransferApp._windows_* 保持一致）
+_AUTOSTART_REGISTRY_VALUE_NAME = "数据传送软件"
+_WINDOWS_TASK_MAIN_NAME = "DataTransferSoftware"
+_WINDOWS_TASK_WATCHDOG_NAME = "DataTransferSoftware_Watchdog"
+
+
+def _is_registry_autostart_enabled():
+    """当前用户注册表 Run 中是否已存在本程序自启项。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        key_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ)
+        try:
+            winreg.QueryValueEx(key, _AUTOSTART_REGISTRY_VALUE_NAME)
+            return True
+        except FileNotFoundError:
+            return False
+        finally:
+            winreg.CloseKey(key)
+    except Exception:
+        return False
+
+
+def _is_windows_scheduled_task_registered():
+    """主程序计划任务是否存在（看门狗单独注册，以主任务为准）。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        r = subprocess.run(
+            ["schtasks", "/Query", "/TN", _WINDOWS_TASK_MAIN_NAME],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
 
 def _build_main_launch_command():
     """构造启动主程序的命令（用于看门狗拉起）。"""
@@ -490,156 +661,222 @@ def _run_watchdog_loop():
             logger.warning("watchdog loop error: %s", e)
             time.sleep(10)
 
-def init_db():
-    """初始化数据库"""
-    logger.debug("initializing database...")
+def _apply_db_pragmas(cursor):
     try:
-        conn = connect_db(10)
-        cursor = conn.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA foreign_keys=ON")
+    except Exception:
+        pass
+
+
+def _is_db_schema_current(cursor) -> bool:
+    try:
+        cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='settings'"
+        )
+        if not cursor.fetchone():
+            return False
+        cursor.execute(
+            "SELECT value FROM settings WHERE key = ?",
+            (SETTINGS_DB_SCHEMA_VERSION,),
+        )
+        row = cursor.fetchone()
+        return bool(row and str(row[0]) == str(DB_SCHEMA_VERSION))
+    except Exception:
+        return False
+
+
+def _set_db_schema_version(cursor):
+    cursor.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+        (SETTINGS_DB_SCHEMA_VERSION, DB_SCHEMA_VERSION),
+    )
+
+
+def _init_db_full_schema(cursor):
+    """完整建表/迁移（仅在 schema 版本不匹配或新库时执行）。"""
+    _apply_db_pragmas(cursor)
+
+    # 创建用户表
+    cursor.execute('''CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'user'
+    )''')
+    
+    # 创建任务表，使用实际的表结构
+    cursor.execute('''CREATE TABLE IF NOT EXISTS tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        source_path TEXT NOT NULL,
+        destination_path TEXT NOT NULL,
+        file_filter TEXT,
+        date_filter INTEGER DEFAULT -1,
+        start_date_filter TEXT,
+        end_date_filter TEXT,
+        schedule_interval INTEGER DEFAULT 0,
+        cron_expression TEXT,
+        is_enabled INTEGER DEFAULT 1,
+        duplicate_handling TEXT DEFAULT 'skip',
+        copy_mode TEXT DEFAULT 'keep_structure',
+        delete_source_after_transfer INTEGER DEFAULT 0,
+        enable_realtime_monitor INTEGER DEFAULT 0,
+        enable_missing_fill INTEGER DEFAULT 0,
+        last_upload_time TEXT,
+        upload_status INTEGER DEFAULT 0,
+        sort_order INTEGER DEFAULT 0
+    )''')
+    cursor.execute("PRAGMA table_info(tasks)")
+    _task_cols = [row[1] for row in cursor.fetchall()]
+    if "sort_order" not in _task_cols:
+        cursor.execute("ALTER TABLE tasks ADD COLUMN sort_order INTEGER DEFAULT 0")
+    if "copy_mode" not in _task_cols:
+        cursor.execute("ALTER TABLE tasks ADD COLUMN copy_mode TEXT DEFAULT 'keep_structure'")
+    if "delete_source_after_transfer" not in _task_cols:
+        cursor.execute("ALTER TABLE tasks ADD COLUMN delete_source_after_transfer INTEGER DEFAULT 0")
+    if "enable_realtime_monitor" not in _task_cols:
+        cursor.execute("ALTER TABLE tasks ADD COLUMN enable_realtime_monitor INTEGER DEFAULT 0")
+    if "enable_missing_fill" not in _task_cols:
+        cursor.execute("ALTER TABLE tasks ADD COLUMN enable_missing_fill INTEGER DEFAULT 0")
+    # 初始化 sort_order：为 0/NULL 的记录按 id 赋值，保证顺序稳定可预测
+    cursor.execute("UPDATE tasks SET sort_order = id WHERE sort_order IS NULL OR sort_order = 0")
+    
+    # 创建传送日志表（用于「传送历史」）
+    cursor.execute('''CREATE TABLE IF NOT EXISTS transfer_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER,
+        file_path TEXT,
+        status TEXT,
+        timestamp TEXT,
+        detail TEXT,
+        FOREIGN KEY (task_id) REFERENCES tasks (id)
+    )''')
+    cursor.execute("PRAGMA table_info(transfer_logs)")
+    _tl_cols = [row[1] for row in cursor.fetchall()]
+    if 'detail' not in _tl_cols:
+        cursor.execute("ALTER TABLE transfer_logs ADD COLUMN detail TEXT")
+    
+    # 创建传输进度表，用于支持断点续传
+    cursor.execute('''CREATE TABLE IF NOT EXISTS transfer_progress (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER,
+        file_path TEXT,
+        dest_path TEXT,
+        bytes_transferred INTEGER DEFAULT 0,
+        total_bytes INTEGER DEFAULT 0
+    )''')
+    # 与断点续传/清理逻辑一致：旧库或早期建表缺列时补齐（CREATE IF NOT EXISTS 不会改已有表结构）
+    cursor.execute("PRAGMA table_info(transfer_progress)")
+    _tp_cols = [row[1] for row in cursor.fetchall()]
+    if "status" not in _tp_cols:
+        cursor.execute("ALTER TABLE transfer_progress ADD COLUMN status TEXT")
+    if "timestamp" not in _tp_cols:
+        cursor.execute("ALTER TABLE transfer_progress ADD COLUMN timestamp TEXT")
+    try:
+        cursor.execute(
+            """UPDATE transfer_progress SET status = 'completed'
+               WHERE (status IS NULL OR TRIM(COALESCE(status, '')) = '')
+               AND COALESCE(total_bytes, 0) > 0
+               AND COALESCE(bytes_transferred, 0) >= total_bytes"""
+        )
+        cursor.execute(
+            """UPDATE transfer_progress SET status = 'in_progress'
+               WHERE status IS NULL OR TRIM(COALESCE(status, '')) = ''"""
+        )
+        _ts_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cursor.execute(
+            """UPDATE transfer_progress SET timestamp = ?
+               WHERE timestamp IS NULL OR TRIM(COALESCE(timestamp, '')) = ''""",
+            (_ts_now,),
+        )
+    except Exception:
+        pass
+    
+    # 创建配置表，用于存储软件设置
+    cursor.execute('''CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT
+    )''')
+    
+    # 创建配置文件表
+    cursor.execute('''CREATE TABLE IF NOT EXISTS config_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        file_path TEXT UNIQUE NOT NULL,
+        last_used TEXT
+    )''')
+    
+    # 创建用户反馈表
+    cursor.execute('''CREATE TABLE IF NOT EXISTS feedback (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        content TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        is_read INTEGER DEFAULT 0
+    )''')
+    
+    # 多组存储凭据（SMB / FTP 预留 / 云存储预留），密码字段存 XOR+Base64 混淆文本
+    cursor.execute('''CREATE TABLE IF NOT EXISTS storage_credentials (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT,
+        protocol TEXT NOT NULL DEFAULT 'smb',
+        host TEXT,
+        share TEXT,
+        base_path TEXT,
+        username TEXT,
+        password_obf TEXT,
+        extra_json TEXT,
+        priority INTEGER DEFAULT 100,
+        enabled INTEGER DEFAULT 1
+    )''')
+        
+    _set_db_schema_version(cursor)
+
+
+def init_db():
+    """初始化数据库：全局写锁 + 重试；schema 已是最新则跳过重迁移。"""
+    logger.debug("initializing database at %s", _get_db_path())
+    last_err = None
+    for attempt in range(_INIT_DB_MAX_RETRIES):
+        conn = None
         try:
-            cursor.execute("PRAGMA journal_mode=WAL")
-            cursor.execute("PRAGMA synchronous=NORMAL")
-        except Exception:
-            pass
-        
-        # 创建用户表
-        cursor.execute('''CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL,
-            role TEXT NOT NULL DEFAULT 'user'
-        )''')
-        
-        # 创建任务表，使用实际的表结构
-        cursor.execute('''CREATE TABLE IF NOT EXISTS tasks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            source_path TEXT NOT NULL,
-            destination_path TEXT NOT NULL,
-            file_filter TEXT,
-            date_filter INTEGER DEFAULT -1,
-            start_date_filter TEXT,
-            end_date_filter TEXT,
-            schedule_interval INTEGER DEFAULT 0,
-            cron_expression TEXT,
-            is_enabled INTEGER DEFAULT 1,
-            duplicate_handling TEXT DEFAULT 'skip',
-            copy_mode TEXT DEFAULT 'keep_structure',
-            delete_source_after_transfer INTEGER DEFAULT 0,
-            enable_realtime_monitor INTEGER DEFAULT 0,
-            enable_missing_fill INTEGER DEFAULT 0,
-            last_upload_time TEXT,
-            upload_status INTEGER DEFAULT 0,
-            sort_order INTEGER DEFAULT 0
-        )''')
-        cursor.execute("PRAGMA table_info(tasks)")
-        _task_cols = [row[1] for row in cursor.fetchall()]
-        if "sort_order" not in _task_cols:
-            cursor.execute("ALTER TABLE tasks ADD COLUMN sort_order INTEGER DEFAULT 0")
-        if "copy_mode" not in _task_cols:
-            cursor.execute("ALTER TABLE tasks ADD COLUMN copy_mode TEXT DEFAULT 'keep_structure'")
-        if "delete_source_after_transfer" not in _task_cols:
-            cursor.execute("ALTER TABLE tasks ADD COLUMN delete_source_after_transfer INTEGER DEFAULT 0")
-        if "enable_realtime_monitor" not in _task_cols:
-            cursor.execute("ALTER TABLE tasks ADD COLUMN enable_realtime_monitor INTEGER DEFAULT 0")
-        if "enable_missing_fill" not in _task_cols:
-            cursor.execute("ALTER TABLE tasks ADD COLUMN enable_missing_fill INTEGER DEFAULT 0")
-        # 初始化 sort_order：为 0/NULL 的记录按 id 赋值，保证顺序稳定可预测
-        cursor.execute("UPDATE tasks SET sort_order = id WHERE sort_order IS NULL OR sort_order = 0")
-        
-        # 创建传送日志表（用于「传送历史」）
-        cursor.execute('''CREATE TABLE IF NOT EXISTS transfer_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id INTEGER,
-            file_path TEXT,
-            status TEXT,
-            timestamp TEXT,
-            detail TEXT,
-            FOREIGN KEY (task_id) REFERENCES tasks (id)
-        )''')
-        cursor.execute("PRAGMA table_info(transfer_logs)")
-        _tl_cols = [row[1] for row in cursor.fetchall()]
-        if 'detail' not in _tl_cols:
-            cursor.execute("ALTER TABLE transfer_logs ADD COLUMN detail TEXT")
-        
-        # 创建传输进度表，用于支持断点续传
-        cursor.execute('''CREATE TABLE IF NOT EXISTS transfer_progress (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id INTEGER,
-            file_path TEXT,
-            dest_path TEXT,
-            bytes_transferred INTEGER DEFAULT 0,
-            total_bytes INTEGER DEFAULT 0
-        )''')
-        # 与断点续传/清理逻辑一致：旧库或早期建表缺列时补齐（CREATE IF NOT EXISTS 不会改已有表结构）
-        cursor.execute("PRAGMA table_info(transfer_progress)")
-        _tp_cols = [row[1] for row in cursor.fetchall()]
-        if "status" not in _tp_cols:
-            cursor.execute("ALTER TABLE transfer_progress ADD COLUMN status TEXT")
-        if "timestamp" not in _tp_cols:
-            cursor.execute("ALTER TABLE transfer_progress ADD COLUMN timestamp TEXT")
-        try:
-            cursor.execute(
-                """UPDATE transfer_progress SET status = 'completed'
-                   WHERE (status IS NULL OR TRIM(COALESCE(status, '')) = '')
-                   AND COALESCE(total_bytes, 0) > 0
-                   AND COALESCE(bytes_transferred, 0) >= total_bytes"""
-            )
-            cursor.execute(
-                """UPDATE transfer_progress SET status = 'in_progress'
-                   WHERE status IS NULL OR TRIM(COALESCE(status, '')) = ''"""
-            )
-            _ts_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            cursor.execute(
-                """UPDATE transfer_progress SET timestamp = ?
-                   WHERE timestamp IS NULL OR TRIM(COALESCE(timestamp, '')) = ''""",
-                (_ts_now,),
-            )
-        except Exception:
-            pass
-        
-        # 创建配置表，用于存储软件设置
-        cursor.execute('''CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )''')
-        
-        # 创建配置文件表
-        cursor.execute('''CREATE TABLE IF NOT EXISTS config_files (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            file_path TEXT UNIQUE NOT NULL,
-            last_used TEXT
-        )''')
-        
-        # 创建用户反馈表
-        cursor.execute('''CREATE TABLE IF NOT EXISTS feedback (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            content TEXT NOT NULL,
-            timestamp TEXT NOT NULL,
-            is_read INTEGER DEFAULT 0
-        )''')
-        
-        # 多组存储凭据（SMB / FTP 预留 / 云存储预留），密码字段存 XOR+Base64 混淆文本
-        cursor.execute('''CREATE TABLE IF NOT EXISTS storage_credentials (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT,
-            protocol TEXT NOT NULL DEFAULT 'smb',
-            host TEXT,
-            share TEXT,
-            base_path TEXT,
-            username TEXT,
-            password_obf TEXT,
-            extra_json TEXT,
-            priority INTEGER DEFAULT 100,
-            enabled INTEGER DEFAULT 1
-        )''')
-        
-        conn.commit()
-        conn.close()
-        logger.debug("database initialized successfully.")
-    except Exception as e:
-        logger.error(f"database initialization failed: {e}")
-        raise
+            with sqlite_write_lock():
+                conn = connect_db(10)
+                cursor = conn.cursor()
+                if _is_db_schema_current(cursor):
+                    _apply_db_pragmas(cursor)
+                    conn.commit()
+                    logger.debug("database schema up-to-date, skip heavy migration")
+                    return True
+                _init_db_full_schema(cursor)
+                conn.commit()
+                logger.debug("database initialized successfully (full migration)")
+                return True
+        except sqlite3.OperationalError as e:
+            last_err = e
+            if "locked" in str(e).lower() and attempt < _INIT_DB_MAX_RETRIES - 1:
+                logger.warning(
+                    "init_db locked (attempt %s/%s), retry...",
+                    attempt + 1,
+                    _INIT_DB_MAX_RETRIES,
+                )
+                time.sleep(_INIT_DB_RETRY_DELAY_SEC)
+                continue
+            logger.error("database initialization failed: %s", e)
+            return False
+        except Exception as e:
+            last_err = e
+            logger.error("database initialization failed: %s", e)
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    if last_err is not None:
+        logger.error("database initialization gave up: %s", last_err)
+    return False
 
 
 def append_transfer_log(task_id, file_path, status, detail=None):
@@ -670,33 +907,35 @@ def append_transfer_log(task_id, file_path, status, detail=None):
         _recent_transfer_logs.update({k: v for k, v in _recent_transfer_logs.items() if v >= cutoff})
 
     try:
-        conn = connect_db(3)
-        cur = conn.cursor()
-        cur.execute(
-            """INSERT INTO transfer_logs (task_id, file_path, status, detail, timestamp)
-               VALUES (?, ?, ?, ?, ?)""",
-            (tid, fp, st, det, ts),
-        )
-        # 长期运行：自动清理旧日志，避免 transfer_logs 无限增长导致查询变慢/库变大
-        try:
-            max_rows = _get_cached_setting_int("transfer_logs_max_rows", int(TRANSFER_LOGS_MAX_ROWS), ttl_sec=5.0)
-            if max_rows > 0:
-                cur.execute(
-                    """
-                    DELETE FROM transfer_logs
-                    WHERE id <= (
-                        SELECT id FROM transfer_logs
-                        ORDER BY id DESC
-                        LIMIT 1 OFFSET ?
-                    )
-                    """,
-                    (max_rows,),
+        with sqlite_write_lock():
+            conn = connect_db(3)
+            cur = conn.cursor()
+            cur.execute(
+                """INSERT INTO transfer_logs (task_id, file_path, status, detail, timestamp)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (tid, fp, st, det, ts),
+            )
+            # 长期运行：自动清理旧日志，避免 transfer_logs 无限增长导致查询变慢/库变大
+            try:
+                max_rows = _get_cached_setting_int(
+                    "transfer_logs_max_rows", int(TRANSFER_LOGS_MAX_ROWS), ttl_sec=5.0
                 )
-        except Exception:
-            # 清理失败不影响主流程
-            pass
-        conn.commit()
-        conn.close()
+                if max_rows > 0:
+                    cur.execute(
+                        """
+                        DELETE FROM transfer_logs
+                        WHERE id <= (
+                            SELECT id FROM transfer_logs
+                            ORDER BY id DESC
+                            LIMIT 1 OFFSET ?
+                        )
+                        """,
+                        (max_rows,),
+                    )
+            except Exception:
+                pass
+            conn.commit()
+            conn.close()
     except Exception as e:
         logger.warning("append_transfer_log 失败: %s", e)
 
@@ -836,10 +1075,10 @@ class TaskFilterProxyModel(QSortFilterProxyModel):
         # 进度列文本
         ix = model.index(source_row, 3, source_parent)
         txt = (model.data(ix, Qt.DisplayRole) or "").strip()
-        if status == 0:  # 未上传
+        if status == 0:  # 未上传（进度列为空）
             return txt == ""
-        if status == 1:  # 上传中
-            return "运行中" in txt or "进度" in txt
+        if status == 1:  # 上传中（含排队）
+            return "排队" in txt or "运行中" in txt or "进度" in txt
         if status == 2:  # 上传完成
             return "完成" in txt or txt == "100%"
         if status == 3:  # 上传失败
@@ -987,6 +1226,9 @@ class TransferWorker(QThread):
         realtime_debounce_ms=500,
         realtime_stable_seconds=2,
         override_files=None,
+        copy_buffer_kb=None,
+        progress_emit_interval_ms=None,
+        parallel_files=1,
         parent=None,
     ):
         super().__init__(parent)
@@ -1018,6 +1260,29 @@ class TransferWorker(QThread):
         self.is_paused = False
         self.is_stopped = False
         self._pause_condition = None
+        try:
+            buf_kb = int(copy_buffer_kb if copy_buffer_kb is not None else DEFAULT_TRANSFER_COPY_BUFFER_KB)
+        except Exception:
+            buf_kb = DEFAULT_TRANSFER_COPY_BUFFER_KB
+        buf_kb = max(64, min(8192, buf_kb))
+        self._copy_buffer_bytes = buf_kb * 1024
+        try:
+            emit_ms = int(
+                progress_emit_interval_ms
+                if progress_emit_interval_ms is not None
+                else DEFAULT_TRANSFER_PROGRESS_EMIT_MS
+            )
+        except Exception:
+            emit_ms = DEFAULT_TRANSFER_PROGRESS_EMIT_MS
+        self._progress_emit_interval_sec = max(0.1, min(2.0, emit_ms / 1000.0))
+        try:
+            self.parallel_files = max(1, min(4, int(parallel_files or 1)))
+        except Exception:
+            self.parallel_files = 1
+        self._ftp_session = None
+        self._dest_precheck_cache = {}
+        self._progress_last_emit = 0.0
+        self._ftp_lock = threading.Lock()
 
     def _compute_dest_path_for_file(self, file_path: str) -> str:
         """根据复制模式计算目标文件路径。"""
@@ -1211,12 +1476,59 @@ class TransferWorker(QThread):
         remote_path = remote_path.replace("\\", "/")
         remote_dir = remote_path.rsplit("/", 1)[0] or "/"
         self._ftp_mkdirs(ftp, remote_dir)
+        blocksize = max(64 * 1024, min(self._copy_buffer_bytes, 4 * 1024 * 1024))
         with open(local_path, "rb") as f:
-            ftp.storbinary("STOR " + remote_path, f, blocksize=64 * 1024)
+            ftp.storbinary("STOR " + remote_path, f, blocksize=blocksize)
 
-    def _dest_needs_retransfer(self, source_file_path: str, progress_info: dict) -> bool:
+    def _ftp_acquire(self):
+        """任务级复用 FTP 连接（run 结束须 _ftp_release）。"""
+        if self._ftp_session is not None:
+            return self._ftp_session
+        self._ftp_session, _ = self._ftp_connect()
+        return self._ftp_session
+
+    def _ftp_release(self):
+        ftp = self._ftp_session
+        self._ftp_session = None
+        if not ftp:
+            return
+        try:
+            ftp.quit()
+        except Exception:
+            try:
+                ftp.close()
+            except Exception:
+                pass
+
+    def _emit_progress_throttled(self, file_path, status, details, task_id):
+        """节流 progress 信号，避免小块复制时刷爆 UI。"""
+        if status != "progress":
+            self.progress.emit(file_path, status, details, str(task_id))
+            return
+        now = time.time()
+        if (now - self._progress_last_emit) >= self._progress_emit_interval_sec:
+            self._progress_last_emit = now
+            self.progress.emit(file_path, status, details, str(task_id))
+
+    @staticmethod
+    def _is_database_file(file_path: str) -> bool:
+        try:
+            return os.path.splitext(file_path)[1].lower() in DATABASE_FILE_EXTENSIONS
+        except Exception:
+            return False
+
+    def _source_dest_mtime_differ(self, source_file_path: str, dest_file_path: str) -> bool:
+        """源/目标修改时间相差超过容差则视为需要同步。"""
+        try:
+            sm = os.stat(source_file_path).st_mtime
+            dm = os.stat(dest_file_path).st_mtime
+            return abs(sm - dm) > float(MTIME_COMPARE_TOLERANCE_SEC)
+        except Exception:
+            return True
+
+    def _dest_needs_retransfer(self, source_file_path: str, progress_info: dict, ftp=None) -> bool:
         """
-        进度表标记 completed 时，若目标相对源「有差异」（缺失、大小不一致等），仍需要再传。
+        进度表标记 completed 时，若目标相对源「有差异」（缺失、大小不一致、修改时间不同等），仍需要再传。
         本地/映射盘走 os 探测；FTP 走 SIZE/NLST（与 run() 中远端判断一致）。连接失败时保守返回 True，避免误跳过。
         """
         try:
@@ -1226,20 +1538,24 @@ class TransferWorker(QThread):
                 except Exception:
                     return True
                 dest_remote = self._compute_dest_path_for_file(source_file_path)
-                try:
-                    ftp, _ = self._ftp_connect()
-                except Exception:
-                    return True
+                own_ftp = False
+                if ftp is None:
+                    try:
+                        ftp, _ = self._ftp_connect()
+                        own_ftp = True
+                    except Exception:
+                        return True
                 try:
                     dest_exists, dest_size = self._ftp_remote_exists_size(ftp, dest_remote)
                 finally:
-                    try:
-                        ftp.quit()
-                    except Exception:
+                    if own_ftp and ftp is not None:
                         try:
-                            ftp.close()
+                            ftp.quit()
                         except Exception:
-                            pass
+                            try:
+                                ftp.close()
+                            except Exception:
+                                pass
                 if not dest_exists:
                     return True
                 if dest_size is not None:
@@ -1248,10 +1564,15 @@ class TransferWorker(QThread):
                     tb = progress_info.get("total_bytes") if isinstance(progress_info, dict) else None
                     if tb and int(tb) > 0 and int(dest_size) != int(tb):
                         return True
+                    # FTP 无可靠 mtime：数据库文件大小相同仍重传，避免同大小旧内容
+                    if self._is_database_file(source_file_path):
+                        return True
                     return False
                 # 存在但拿不到 SIZE：无法确认与源是否一致，仅在与进度记录明显不符时再传
                 tb = progress_info.get("total_bytes") if isinstance(progress_info, dict) else None
                 if tb and int(tb) > 0 and int(tb) != int(src_sz):
+                    return True
+                if self._is_database_file(source_file_path):
                     return True
                 return False
             dest_fp = self._compute_dest_path_for_file(source_file_path)
@@ -1269,6 +1590,12 @@ class TransferWorker(QThread):
             if tb and int(tb) > 0 and dst_sz != int(tb):
                 return True
             if src_sz is not None and dst_sz != int(src_sz):
+                return True
+            # 大小相同：必须修改时间也一致（容差内），否则需要再传
+            try:
+                if self._source_dest_mtime_differ(source_file_path, dest_fp):
+                    return True
+            except Exception:
                 return True
             return False
         except Exception:
@@ -1391,6 +1718,246 @@ class TransferWorker(QThread):
             # 处理文件读取错误
             self.log_signal.emit(f"比较文件内容时出错: {str(e)}")
             return False
+
+    def _process_one_file(self, file_path):
+        """
+        处理单个文件。返回 'stop' | 'counted'（计入进度）| 'continue'（未计入）。
+        """
+        if self.is_stopped:
+            return "stop"
+        while self.is_paused and not self.is_stopped:
+            self.msleep(100)
+        if self.is_stopped:
+            return "stop"
+
+        if not os.path.exists(file_path):
+            error_msg = "文件不存在，可能已被删除"
+            self.progress.emit(file_path, "error", error_msg, str(self.task_id))
+            self.log_signal.emit(f"任务 {self.task_id}: 文件不存在，可能已被删除: {file_path}")
+            return "continue"
+
+        if not os.access(file_path, os.R_OK):
+            error_msg = "文件不可读，没有读取权限"
+            self.progress.emit(file_path, "error", error_msg, str(self.task_id))
+            self.log_signal.emit(f"任务 {self.task_id}: 文件不可读，没有读取权限: {file_path}")
+            return "continue"
+
+        dest_file_path = self._compute_dest_path_for_file(file_path)
+        try:
+            if not self._is_ftp_destination():
+                os.makedirs(os.path.dirname(dest_file_path), exist_ok=True)
+        except Exception:
+            pass
+
+        cached = self._dest_status_from_cache(dest_file_path)
+        dest_exists = False
+        dest_size = None
+        dest_mtime = None
+        if cached is not None:
+            dest_exists, dest_size, dest_mtime = cached
+        elif self._is_ftp_destination():
+            try:
+                with self._ftp_lock:
+                    ftp = self._ftp_acquire()
+                    dest_exists, dest_size = self._ftp_remote_exists_size(ftp, dest_file_path)
+            except Exception:
+                dest_exists = False
+        else:
+            dest_exists = os.path.exists(dest_file_path)
+            if dest_exists:
+                try:
+                    st = os.stat(dest_file_path)
+                    dest_size = st.st_size
+                    dest_mtime = st.st_mtime
+                except Exception:
+                    dest_exists = False
+
+        if dest_exists:
+            source_stat = os.stat(file_path)
+            is_flat = (self.copy_mode or "").strip().lower() == "flat"
+
+            if self.repeat_handling == "skip_by_size_date":
+                same_size = (
+                    (dest_size == source_stat.st_size)
+                    if self._is_ftp_destination()
+                    else (source_stat.st_size == dest_size)
+                )
+                same_time = (
+                    True
+                    if self._is_ftp_destination()
+                    else (
+                        dest_mtime is not None
+                        and source_stat.st_mtime == dest_mtime
+                    )
+                )
+                if (self._is_ftp_destination() and same_size) or (
+                    not self._is_ftp_destination() and same_size and same_time
+                ):
+                    # 数据库：大小+日期相同仍可能内容不同，改做内容比对
+                    if (
+                        not self._is_ftp_destination()
+                        and self._is_database_file(file_path)
+                    ):
+                        if self._compare_file_content(file_path, dest_file_path):
+                            self.progress.emit(
+                                file_path,
+                                "skipped",
+                                "数据库文件内容相同，跳过",
+                                str(self.task_id),
+                            )
+                            self.log_signal.emit(
+                                f"任务 {self.task_id}: 数据库文件内容相同，跳过 {file_path}"
+                            )
+                            return "counted"
+                        self.log_signal.emit(
+                            f"任务 {self.task_id}: 数据库文件大小日期相同但内容不同，覆盖 {file_path}"
+                        )
+                    else:
+                        self.progress.emit(
+                            file_path, "skipped", "文件大小和日期相同，跳过", str(self.task_id)
+                        )
+                        self.log_signal.emit(
+                            f"任务 {self.task_id}: 文件大小和日期相同，跳过 {file_path}"
+                        )
+                        return "counted"
+                if is_flat:
+                    new_dest = self._unique_flat_dest_path(dest_file_path)
+                    if new_dest != dest_file_path:
+                        self.log_signal.emit(
+                            f"任务 {self.task_id}: 扁平化复制同名冲突，重命名落盘: "
+                            f"{os.path.basename(dest_file_path)} -> {os.path.basename(new_dest)}"
+                        )
+                    dest_file_path = new_dest
+                else:
+                    self.log_signal.emit(
+                        f"任务 {self.task_id}: 文件大小或日期不同，覆盖 {file_path}"
+                    )
+            elif self.repeat_handling == "overwrite_by_size_date":
+                same_size = (
+                    (dest_size == source_stat.st_size)
+                    if self._is_ftp_destination()
+                    else (source_stat.st_size == dest_size)
+                )
+                same_time = (
+                    True
+                    if self._is_ftp_destination()
+                    else (
+                        dest_mtime is not None
+                        and source_stat.st_mtime == dest_mtime
+                    )
+                )
+                if (self._is_ftp_destination() and same_size) or (
+                    not self._is_ftp_destination() and same_size and same_time
+                ):
+                    if (
+                        not self._is_ftp_destination()
+                        and self._is_database_file(file_path)
+                    ):
+                        if self._compare_file_content(file_path, dest_file_path):
+                            self.progress.emit(
+                                file_path,
+                                "skipped",
+                                "数据库文件内容相同，跳过",
+                                str(self.task_id),
+                            )
+                            self.log_signal.emit(
+                                f"任务 {self.task_id}: 数据库文件内容相同，跳过 {file_path}"
+                            )
+                            return "counted"
+                        self.log_signal.emit(
+                            f"任务 {self.task_id}: 数据库文件大小日期相同但内容不同，覆盖 {file_path}"
+                        )
+                    else:
+                        self.progress.emit(
+                            file_path, "skipped", "文件大小和日期相同，跳过", str(self.task_id)
+                        )
+                        self.log_signal.emit(
+                            f"任务 {self.task_id}: 文件大小和日期相同，跳过 {file_path}"
+                        )
+                        return "counted"
+                self.log_signal.emit(
+                    f"任务 {self.task_id}: 文件大小或日期不同，覆盖 {file_path}"
+                )
+            elif self.repeat_handling == "skip_by_content":
+                if self._is_ftp_destination():
+                    if dest_size == source_stat.st_size and dest_size is not None:
+                        self.progress.emit(
+                            file_path,
+                            "skipped",
+                            "文件内容相同(按大小判断)，跳过",
+                            str(self.task_id),
+                        )
+                        self.log_signal.emit(
+                            f"任务 {self.task_id}: FTP 目标大小相同，跳过 {file_path}"
+                        )
+                        return "counted"
+                    self.log_signal.emit(
+                        f"任务 {self.task_id}: FTP 目标大小不同，覆盖 {file_path}"
+                    )
+                elif self._compare_file_content(file_path, dest_file_path):
+                    self.progress.emit(
+                        file_path, "skipped", "文件内容相同，跳过", str(self.task_id)
+                    )
+                    self.log_signal.emit(
+                        f"任务 {self.task_id}: 文件内容相同，跳过 {file_path}"
+                    )
+                    return "counted"
+                elif is_flat:
+                    new_dest = self._unique_flat_dest_path(dest_file_path)
+                    if new_dest != dest_file_path:
+                        self.log_signal.emit(
+                            f"任务 {self.task_id}: 扁平化复制同名冲突，重命名落盘: "
+                            f"{os.path.basename(dest_file_path)} -> {os.path.basename(new_dest)}"
+                        )
+                    dest_file_path = new_dest
+                else:
+                    self.log_signal.emit(
+                        f"任务 {self.task_id}: 文件内容不同，覆盖 {file_path}"
+                    )
+
+        if not self._wait_for_file_stable(file_path):
+            self.progress.emit(
+                file_path, "error", "文件不稳定或已停止，跳过", str(self.task_id)
+            )
+            return "continue"
+
+        success, msg = self._transfer_file_chunked(file_path, dest_file_path)
+        if success:
+            self.progress.emit(file_path, "success", msg, str(self.task_id))
+            try:
+                if self.delete_source_after_transfer:
+                    if not (
+                        str(dest_file_path).lower().startswith("ftp:")
+                        or str(dest_file_path).lower().startswith("ftps:")
+                    ):
+                        if os.path.exists(dest_file_path):
+                            try:
+                                if os.path.getsize(file_path) == os.path.getsize(dest_file_path):
+                                    os.remove(file_path)
+                                    self.log_signal.emit(
+                                        f"任务 {self.task_id}: 传送成功后已删除源文件: {file_path}"
+                                    )
+                                else:
+                                    self.log_signal.emit(
+                                        f"任务 {self.task_id}: 源/目标大小不一致，未删除源文件: {file_path}"
+                                    )
+                            except Exception as e:
+                                self.log_signal.emit(
+                                    f"任务 {self.task_id}: 删除源文件失败(已忽略): {file_path}，原因: {e}"
+                                )
+            except Exception:
+                pass
+            return "counted"
+
+        error_msg = f"传送失败: {msg}"
+        self.progress.emit(file_path, "error", error_msg, str(self.task_id))
+        self.log_signal.emit(f"任务 {self.task_id}: 传送文件 {file_path} 时出错: {msg}")
+        import traceback
+
+        self.log_signal.emit(
+            f"任务 {self.task_id}: 详细错误信息: {traceback.format_exc()}"
+        )
+        return "continue"
         
     def run(self):
         """执行文件传送任务"""
@@ -1498,165 +2065,66 @@ class TransferWorker(QThread):
             is_ftp = self.destination_path.lower().startswith('ftp:') or self.destination_path.lower().startswith('ftps:')
             if not is_ftp:
                 os.makedirs(self.destination_path, exist_ok=True)
-            
-            # 传送每个文件
-            for file_path in files_to_transfer:
-                if self.is_stopped:
-                    self.log_signal.emit(f"任务 {self.task_id}: 任务被停止")
-                    self.finished_signal.emit(str(self.task_id), "stopped")
-                    return
-                
-                # 检查暂停
-                while self.is_paused and not self.is_stopped:
-                    self.msleep(100)  # 暂停100毫秒
-                
-                if self.is_stopped:
-                    self.log_signal.emit(f"任务 {self.task_id}: 任务被停止")
-                    self.finished_signal.emit(str(self.task_id), "stopped")
-                    return
-                
-                # 1. 检查源文件是否存在（防止遍历后被删除）
-                if not os.path.exists(file_path):
-                    error_msg = '文件不存在，可能已被删除'
-                    self.progress.emit(file_path, 'error', error_msg, str(self.task_id))
-                    self.log_signal.emit(f"任务 {self.task_id}: 文件不存在，可能已被删除: {file_path}")
-                    continue
-                
-                # 2. 检查源文件是否可读
-                if not os.access(file_path, os.R_OK):
-                    error_msg = '文件不可读，没有读取权限'
-                    self.progress.emit(file_path, 'error', error_msg, str(self.task_id))
-                    self.log_signal.emit(f"任务 {self.task_id}: 文件不可读，没有读取权限: {file_path}")
-                    continue
-                
-                # 3. 检查目标文件是否已存在
-                dest_file_path = self._compute_dest_path_for_file(file_path)
-                # keep_structure 时确保父目录存在（FTP 由 _transfer_file_chunked 内部处理/降级）
-                try:
-                    if not self._is_ftp_destination():
-                        os.makedirs(os.path.dirname(dest_file_path), exist_ok=True)
-                except Exception:
-                    pass
-                # FTP：用远端探测判断是否存在；本地：os.path.exists
-                dest_exists = False
-                dest_size = None
-                if self._is_ftp_destination():
-                    try:
-                        ftp, _ = self._ftp_connect()
-                        try:
-                            dest_exists, dest_size = self._ftp_remote_exists_size(ftp, dest_file_path)
-                        finally:
-                            try:
-                                ftp.quit()
-                            except Exception:
-                                try:
-                                    ftp.close()
-                                except Exception:
-                                    pass
-                    except Exception:
-                        dest_exists = False
-                else:
-                    dest_exists = os.path.exists(dest_file_path)
 
-                if dest_exists:
-                    # 获取源文件和目标文件的属性
-                    source_stat = os.stat(file_path)
-                    dest_stat = os.stat(dest_file_path) if not self._is_ftp_destination() else None
-                    is_flat = (self.copy_mode or "").strip().lower() == "flat"
-                    
-                    if self.repeat_handling == 'skip_by_size_date':
-                        # 日期大小一致跳过
-                        same_size = (dest_size == source_stat.st_size) if self._is_ftp_destination() else (source_stat.st_size == dest_stat.st_size)
-                        # FTP 无可靠 mtime：以 size 为准；本地仍按 size+mtime
-                        if (self._is_ftp_destination() and same_size) or (not self._is_ftp_destination() and source_stat.st_size == dest_stat.st_size and source_stat.st_mtime == dest_stat.st_mtime):
-                            self.progress.emit(file_path, "skipped", "文件大小和日期相同，跳过", str(self.task_id))
-                            self.log_signal.emit(f"任务 {self.task_id}: 文件大小和日期相同，跳过 {file_path}")
-                            transferred_files += 1
-                            continue
-                        else:
-                            # 大小或日期不同：扁平化为避免误覆盖，改为重命名落盘；否则执行覆盖
-                            if is_flat:
-                                new_dest = self._unique_flat_dest_path(dest_file_path)
-                                if new_dest != dest_file_path:
-                                    self.log_signal.emit(f"任务 {self.task_id}: 扁平化复制同名冲突，重命名落盘: {os.path.basename(dest_file_path)} -> {os.path.basename(new_dest)}")
-                                dest_file_path = new_dest
-                            else:
-                                self.log_signal.emit(f"任务 {self.task_id}: 文件大小或日期不同，覆盖 {file_path}")
-                    elif self.repeat_handling == 'overwrite_by_size_date':
-                        # 日期大小不一致覆盖
-                        same_size = (dest_size == source_stat.st_size) if self._is_ftp_destination() else (source_stat.st_size == dest_stat.st_size)
-                        if (self._is_ftp_destination() and same_size) or (not self._is_ftp_destination() and source_stat.st_size == dest_stat.st_size and source_stat.st_mtime == dest_stat.st_mtime):
-                            self.progress.emit(file_path, "skipped", "文件大小和日期相同，跳过", str(self.task_id))
-                            self.log_signal.emit(f"任务 {self.task_id}: 文件大小和日期相同，跳过 {file_path}")
-                            transferred_files += 1
-                            continue
-                        else:
-                            # 大小或日期不同，执行覆盖
-                            self.log_signal.emit(f"任务 {self.task_id}: 文件大小或日期不同，覆盖 {file_path}")
-                    elif self.repeat_handling == 'skip_by_content':
-                        # 文件内容是否一致，如果一致则跳过不一致覆盖
-                        # FTP 内容对比成本高且需要下载：当前版本在 FTP 场景降级为按 size 判断
-                        if self._is_ftp_destination():
-                            if dest_size == source_stat.st_size and dest_size is not None:
-                                self.progress.emit(file_path, "skipped", "文件内容相同(按大小判断)，跳过", str(self.task_id))
-                                self.log_signal.emit(f"任务 {self.task_id}: FTP 目标大小相同，跳过 {file_path}")
-                                transferred_files += 1
-                                continue
-                            else:
-                                self.log_signal.emit(f"任务 {self.task_id}: FTP 目标大小不同，覆盖 {file_path}")
-                        elif self._compare_file_content(file_path, dest_file_path):
-                            self.progress.emit(file_path, "skipped", "文件内容相同，跳过", str(self.task_id))
-                            self.log_signal.emit(f"任务 {self.task_id}: 文件内容相同，跳过 {file_path}")
-                            transferred_files += 1
-                            continue
-                        else:
-                            # 文件内容不同：扁平化为避免误覆盖，改为重命名落盘；否则执行覆盖
-                            if is_flat:
-                                new_dest = self._unique_flat_dest_path(dest_file_path)
-                                if new_dest != dest_file_path:
-                                    self.log_signal.emit(f"任务 {self.task_id}: 扁平化复制同名冲突，重命名落盘: {os.path.basename(dest_file_path)} -> {os.path.basename(new_dest)}")
-                                dest_file_path = new_dest
-                            else:
-                                self.log_signal.emit(f"任务 {self.task_id}: 文件内容不同，覆盖 {file_path}")
-                
-                # 实时传送稳定性：等待源文件写入完成
-                if not self._wait_for_file_stable(file_path):
-                    self.progress.emit(file_path, 'error', "文件不稳定或已停止，跳过", str(self.task_id))
-                    continue
+            self._batch_precheck_dest(files_to_transfer)
 
-                # 执行分块文件传送
-                success, msg = self._transfer_file_chunked(file_path, dest_file_path)
-                if success:
-                    self.progress.emit(file_path, "success", msg, str(self.task_id))
+            parallel = self.parallel_files
+            if self._is_ftp_destination():
+                parallel = 1
+
+            def _after_one_file(result):
+                nonlocal transferred_files
+                if result == "stop":
+                    return False
+                if result == "counted":
                     transferred_files += 1
-                    # 可选：成功后删除源文件（稳定优先：只影响当前文件，不影响整体任务）
-                    try:
-                        if self.delete_source_after_transfer:
-                            # FTP 目标路径不执行删除（避免误判）
-                            if not (str(dest_file_path).lower().startswith("ftp:") or str(dest_file_path).lower().startswith("ftps:")):
-                                # 基础校验：目标存在且大小一致
-                                if os.path.exists(dest_file_path):
-                                    try:
-                                        if os.path.getsize(file_path) == os.path.getsize(dest_file_path):
-                                            os.remove(file_path)
-                                            self.log_signal.emit(f"任务 {self.task_id}: 传送成功后已删除源文件: {file_path}")
-                                        else:
-                                            self.log_signal.emit(f"任务 {self.task_id}: 源/目标大小不一致，未删除源文件: {file_path}")
-                                    except Exception as e:
-                                        self.log_signal.emit(f"任务 {self.task_id}: 删除源文件失败(已忽略): {file_path}，原因: {e}")
-                    except Exception:
-                        pass
-                else:
-                    error_msg = f"传送失败: {msg}"
-                    self.progress.emit(file_path, 'error', error_msg, str(self.task_id))
-                    self.log_signal.emit(f"任务 {self.task_id}: 传送文件 {file_path} 时出错: {msg}")
-                    # 记录详细错误堆栈
-                    import traceback
-                    self.log_signal.emit(f"任务 {self.task_id}: 详细错误信息: {traceback.format_exc()}")
-                
-                # 发送进度更新
                 progress_text = f"{transferred_files}/{total_files}"
-                self.progress.emit(file_path, "progress", progress_text, str(self.task_id))
+                self.progress.emit("", "progress", progress_text, str(self.task_id))
+                return True
+
+            if parallel <= 1:
+                for file_path in files_to_transfer:
+                    if self.is_stopped:
+                        self.log_signal.emit(f"任务 {self.task_id}: 任务被停止")
+                        self.finished_signal.emit(str(self.task_id), "stopped")
+                        return
+                    result = self._process_one_file(file_path)
+                    if not _after_one_file(result):
+                        self.log_signal.emit(f"任务 {self.task_id}: 任务被停止")
+                        self.finished_signal.emit(str(self.task_id), "stopped")
+                        return
+            else:
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+
+                with ThreadPoolExecutor(max_workers=parallel) as pool:
+                    futures = {
+                        pool.submit(self._process_one_file, fp): fp for fp in files_to_transfer
+                    }
+                    for fut in as_completed(futures):
+                        if self.is_stopped:
+                            try:
+                                pool.shutdown(wait=False, cancel_futures=True)
+                            except TypeError:
+                                pool.shutdown(wait=False)
+                            self.log_signal.emit(f"任务 {self.task_id}: 任务被停止")
+                            self.finished_signal.emit(str(self.task_id), "stopped")
+                            return
+                        try:
+                            result = fut.result()
+                        except Exception as e:
+                            fp = futures.get(fut, "")
+                            self.log_signal.emit(
+                                f"任务 {self.task_id}: 处理文件 {fp} 异常: {e}"
+                            )
+                            result = "continue"
+                        if not _after_one_file(result):
+                            try:
+                                pool.shutdown(wait=False, cancel_futures=True)
+                            except TypeError:
+                                pool.shutdown(wait=False)
+                            self.log_signal.emit(f"任务 {self.task_id}: 任务被停止")
+                            self.finished_signal.emit(str(self.task_id), "stopped")
+                            return
             
             # 任务完成时发送100%进度更新
             final_progress = f"{transferred_files}/{total_files}"
@@ -1671,6 +2139,8 @@ class TransferWorker(QThread):
             # 出错时发送当前进度更新
             self.progress.emit('', 'progress', f"{transferred_files}/{total_files}", str(self.task_id))
             self.finished_signal.emit(str(self.task_id), "error")
+        finally:
+            self._ftp_release()
     
     def _get_files_to_transfer(self):
         """
@@ -1707,50 +2177,138 @@ class TransferWorker(QThread):
 
         # 源侧全量候选（仅筛选/日期，不看进度）→ 再叠加上目标与续传状态
         source_candidates = self._list_source_files_for_missing_fill()
-        for file_path in source_candidates:
-            if file_path in transferred_files:
-                st = transferred_files[file_path].get("status")
-                if st == "completed":
-                    if self.ignore_completed_progress or self._dest_needs_retransfer(
-                        file_path, transferred_files[file_path]
-                    ):
-                        files_to_transfer.append(file_path)
+        skip_completed_count = 0
+        ftp_conn = None
+        own_ftp = False
+        if self._is_ftp_destination():
+            try:
+                ftp_conn, _ = self._ftp_connect()
+                own_ftp = True
+            except Exception:
+                ftp_conn = None
+        try:
+            for file_path in source_candidates:
+                if file_path in transferred_files:
+                    st = transferred_files[file_path].get("status")
+                    if st == "completed":
+                        if self.ignore_completed_progress or self._dest_needs_retransfer(
+                            file_path, transferred_files[file_path], ftp=ftp_conn
+                        ):
+                            files_to_transfer.append(file_path)
+                        else:
+                            skip_completed_count += 1
                     else:
-                        self.log_signal.emit(f"文件 {file_path} 已传输完成，跳过")
+                        files_to_transfer.append(file_path)
                 else:
                     files_to_transfer.append(file_path)
-            else:
-                files_to_transfer.append(file_path)
+        finally:
+            if own_ftp and ftp_conn is not None:
+                try:
+                    ftp_conn.quit()
+                except Exception:
+                    try:
+                        ftp_conn.close()
+                    except Exception:
+                        pass
+
+        if skip_completed_count > 0:
+            self.log_signal.emit(
+                f"任务 {self.task_id}: 已跳过 {skip_completed_count} 个已完成且目标一致的文件"
+            )
 
         return files_to_transfer
+
+    def _batch_precheck_dest(self, files_to_transfer):
+        """run() 前批量探测目标，避免每个文件重复 stat/FTP 握手。"""
+        cache = {}
+        if not files_to_transfer:
+            self._dest_precheck_cache = cache
+            return
+        ftp = None
+        if self._is_ftp_destination():
+            try:
+                ftp = self._ftp_acquire()
+            except Exception:
+                ftp = None
+        for file_path in files_to_transfer:
+            try:
+                dest_fp = self._compute_dest_path_for_file(file_path)
+            except Exception:
+                continue
+            if dest_fp in cache:
+                continue
+            try:
+                if self._is_ftp_destination():
+                    if ftp:
+                        exists, size = self._ftp_remote_exists_size(ftp, dest_fp)
+                        cache[dest_fp] = (exists, size, None)
+                    else:
+                        cache[dest_fp] = (False, None, None)
+                elif os.path.exists(dest_fp):
+                    st = os.stat(dest_fp)
+                    cache[dest_fp] = (True, st.st_size, st.st_mtime)
+                else:
+                    cache[dest_fp] = (False, None, None)
+            except Exception:
+                cache[dest_fp] = (False, None, None)
+        self._dest_precheck_cache = cache
+
+    def _dest_status_from_cache(self, dest_file_path):
+        """返回 (exists, size, mtime) 或 None（无缓存）。"""
+        if not dest_file_path:
+            return None
+        return self._dest_precheck_cache.get(dest_file_path)
+
+    def _iter_source_files(self):
+        """scandir 递归枚举源文件，筛选时尽量复用一次 stat。"""
+        if not os.path.exists(self.source_path):
+            return
+        if os.path.isfile(self.source_path):
+            try:
+                st = os.stat(self.source_path)
+                if self._should_transfer_file(self.source_path, st=st):
+                    yield self.source_path
+            except Exception:
+                if self._should_transfer_file(self.source_path):
+                    yield self.source_path
+            return
+        stack = [self.source_path]
+        while stack:
+            if self.is_stopped:
+                return
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if self.is_stopped:
+                            return
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                try:
+                                    st = entry.stat(follow_symlinks=False)
+                                except Exception:
+                                    st = None
+                                if self._should_transfer_file(entry.path, st=st):
+                                    yield entry.path
+                        except Exception:
+                            continue
+            except Exception as e:
+                try:
+                    self.log_signal.emit(f"遍历目录时出错: {e}")
+                except Exception:
+                    pass
 
     def _list_source_files_for_missing_fill(self):
         """
         枚举源侧符合筛选/日期条件的文件（不读 transfer_progress）。
         用于：① 目标缺失补充定时器的候选集；② _get_files_to_transfer 的「比对」第一步（与手动/自动触发一致）。
         """
-        out = []
-        if not os.path.exists(self.source_path):
-            return out
-        if os.path.isfile(self.source_path):
-            if self._should_transfer_file(self.source_path):
-                out.append(self.source_path)
-            return out
-        try:
-            for root, dirs, files in os.walk(self.source_path):
-                for file in files:
-                    file_path = os.path.join(root, file)
-                    if self._should_transfer_file(file_path):
-                        out.append(file_path)
-        except Exception as e:
-            try:
-                self.log_signal.emit(f"遍历目录时出错: {e}")
-            except Exception:
-                pass
-        return out
+        return list(self._iter_source_files())
     
-    def _should_transfer_file(self, file_path):
-        """判断文件是否应该被传送"""
+    def _should_transfer_file(self, file_path, st=None):
+        """判断文件是否应该被传送；st 为 os.stat 结果时可避免重复 stat。"""
         try:
             # 安全获取文件名
             try:
@@ -1782,7 +2340,10 @@ class TransferWorker(QThread):
             # 日期过滤（根据天数）
             if self.date_filter_days > 0:
                 try:
-                    file_mtime = datetime.fromtimestamp(os.path.getmtime(file_path))
+                    if st is not None:
+                        file_mtime = datetime.fromtimestamp(st.st_mtime)
+                    else:
+                        file_mtime = datetime.fromtimestamp(os.path.getmtime(file_path))
                     days_diff = (datetime.now() - file_mtime).days
                     if days_diff > self.date_filter_days:
                         return False
@@ -1803,7 +2364,10 @@ class TransferWorker(QThread):
                     
                     start_date = parse_date(self.start_date_str)
                     end_date = parse_date(self.end_date_str)
-                    file_mtime = datetime.fromtimestamp(os.path.getmtime(file_path))
+                    if st is not None:
+                        file_mtime = datetime.fromtimestamp(st.st_mtime)
+                    else:
+                        file_mtime = datetime.fromtimestamp(os.path.getmtime(file_path))
                     if not (start_date <= file_mtime <= end_date):
                         return False
                 except Exception as e:
@@ -1843,135 +2407,155 @@ class TransferWorker(QThread):
                 except Exception:
                     pass
             
-            # 获取数据库连接
-            conn = connect_db()
-            cursor = conn.cursor()
-            
             # 获取源文件大小
             source_stat = os.stat(file_path)
             total_bytes = source_stat.st_size
-            
-            # 检查目标文件是否存在（仅本地路径需要）
             bytes_transferred = 0
-            if not is_ftp and os.path.exists(dest_file_path):
-                # 目标文件已存在，检查是否已完成传输
-                dest_stat = os.stat(dest_file_path)
-                bytes_transferred = dest_stat.st_size
-                
-                # 大小一致且修改时间一致：视为无差异，可跳过；否则视为有差异须再传（避免 run() 已判覆盖但此处仍早退）
-                if bytes_transferred == total_bytes:
-                    try:
-                        if dest_stat.st_mtime == source_stat.st_mtime:
-                            cursor.execute(
-                                """UPDATE transfer_progress SET
-                                        bytes_transferred = ?,
-                                        total_bytes = ?,
-                                        status = 'completed',
-                                        timestamp = ?
-                                      WHERE task_id = ? AND file_path = ?""",
-                                (
-                                    bytes_transferred,
-                                    total_bytes,
-                                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                    self.task_id,
-                                    file_path,
-                                ),
-                            )
-                            conn.commit()
-                            conn.close()
-                            return True, "文件已传输完成，跳过"
-                    except Exception:
-                        pass
-                    try:
-                        os.remove(dest_file_path)
-                    except Exception:
-                        try:
-                            with open(dest_file_path, "wb"):
-                                pass
-                        except Exception as e2:
-                            conn.commit()
-                            conn.close()
-                            return (
-                                False,
-                                f"目标与源修改时间不一致但无法清空目标文件: {e2}",
-                            )
-                    bytes_transferred = 0
-                # 如果目标文件大小大于源文件大小，删除目标文件重新传输
-                elif bytes_transferred > total_bytes:
-                    os.remove(dest_file_path)
-                    bytes_transferred = 0
-            elif is_ftp:
-                # FTP：不走本地断点续传逻辑（先做稳定可用的覆盖上传/按大小跳过）
-                bytes_transferred = 0
-            
-            # 创建或更新传输进度记录
-            cursor.execute('''SELECT id FROM transfer_progress 
-                              WHERE task_id = ? AND file_path = ?''',
-                          (self.task_id, file_path))
-            progress_id = cursor.fetchone()
-            
-            if progress_id:
-                # 更新传输进度记录
-                cursor.execute('''UPDATE transfer_progress SET 
-                                    dest_path = ?, 
-                                    bytes_transferred = ?, 
-                                    total_bytes = ?, 
-                                    status = 'in_progress',
-                                    timestamp = ? 
-                                  WHERE id = ?''',
-                                  (dest_file_path, bytes_transferred, total_bytes, 
-                                   datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                   progress_id[0]))
-            else:
-                # 创建传输进度记录
-                cursor.execute('''INSERT INTO transfer_progress 
-                                  (task_id, file_path, dest_path, bytes_transferred, 
-                                   total_bytes, status, timestamp) 
-                                  VALUES (?, ?, ?, ?, ?, ?, ?)''',
-                                (self.task_id, file_path, dest_file_path, bytes_transferred, 
-                                 total_bytes, 'in_progress', 
-                                 datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-            conn.commit()
-            conn.close()
-            
-            # FTP 上传（稳定优先：覆盖上传；skip_by_* 在 run() 中已尽量处理）
-            if is_ftp:
-                ftp, _base = self._ftp_connect()
-                try:
-                    self._ftp_upload_file(ftp, file_path, dest_file_path)
-                finally:
-                    try:
-                        ftp.quit()
-                    except Exception:
-                        try:
-                            ftp.close()
-                        except Exception:
-                            pass
 
-                # 更新进度记录
+            with sqlite_write_lock():
                 conn = connect_db()
                 cursor = conn.cursor()
+
+                # 检查目标文件是否存在（仅本地路径需要）
+                if not is_ftp and os.path.exists(dest_file_path):
+                    dest_stat = os.stat(dest_file_path)
+                    bytes_transferred = dest_stat.st_size
+                    if bytes_transferred == total_bytes:
+                        try:
+                            mtime_match = dest_stat.st_mtime == source_stat.st_mtime
+                            if mtime_match and not self._is_database_file(file_path):
+                                cursor.execute(
+                                    """UPDATE transfer_progress SET
+                                            bytes_transferred = ?,
+                                            total_bytes = ?,
+                                            status = 'completed',
+                                            timestamp = ?
+                                          WHERE task_id = ? AND file_path = ?""",
+                                    (
+                                        bytes_transferred,
+                                        total_bytes,
+                                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                        self.task_id,
+                                        file_path,
+                                    ),
+                                )
+                                conn.commit()
+                                conn.close()
+                                return True, "文件已传输完成，跳过"
+                            if mtime_match and self._is_database_file(file_path):
+                                if self._compare_file_content(file_path, dest_file_path):
+                                    cursor.execute(
+                                        """UPDATE transfer_progress SET
+                                                bytes_transferred = ?,
+                                                total_bytes = ?,
+                                                status = 'completed',
+                                                timestamp = ?
+                                              WHERE task_id = ? AND file_path = ?""",
+                                        (
+                                            bytes_transferred,
+                                            total_bytes,
+                                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                            self.task_id,
+                                            file_path,
+                                        ),
+                                    )
+                                    conn.commit()
+                                    conn.close()
+                                    return True, "数据库文件内容相同，跳过"
+                        except Exception:
+                            pass
+                        try:
+                            os.remove(dest_file_path)
+                        except Exception:
+                            try:
+                                with open(dest_file_path, "wb"):
+                                    pass
+                            except Exception as e2:
+                                conn.commit()
+                                conn.close()
+                                return (
+                                    False,
+                                    f"目标与源修改时间不一致但无法清空目标文件: {e2}",
+                                )
+                        bytes_transferred = 0
+                    elif bytes_transferred > total_bytes:
+                        os.remove(dest_file_path)
+                        bytes_transferred = 0
+
                 cursor.execute(
-                    '''UPDATE transfer_progress SET 
-                           bytes_transferred = ?, 
-                           total_bytes = ?, 
-                           status = 'completed',
-                           timestamp = ? 
-                       WHERE task_id = ? AND file_path = ?''',
-                    (
-                        total_bytes,
-                        total_bytes,
-                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        self.task_id,
-                        file_path,
-                    ),
+                    """SELECT id FROM transfer_progress
+                       WHERE task_id = ? AND file_path = ?""",
+                    (self.task_id, file_path),
                 )
+                progress_id = cursor.fetchone()
+
+                if progress_id:
+                    cursor.execute(
+                        """UPDATE transfer_progress SET
+                                dest_path = ?,
+                                bytes_transferred = ?,
+                                total_bytes = ?,
+                                status = 'in_progress',
+                                timestamp = ?
+                              WHERE id = ?""",
+                        (
+                            dest_file_path,
+                            bytes_transferred,
+                            total_bytes,
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            progress_id[0],
+                        ),
+                    )
+                else:
+                    cursor.execute(
+                        """INSERT INTO transfer_progress
+                              (task_id, file_path, dest_path, bytes_transferred,
+                               total_bytes, status, timestamp)
+                              VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            self.task_id,
+                            file_path,
+                            dest_file_path,
+                            bytes_transferred,
+                            total_bytes,
+                            "in_progress",
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        ),
+                    )
                 conn.commit()
                 conn.close()
+
+            # FTP 上传（复用任务级连接）
+            if is_ftp:
+                with self._ftp_lock:
+                    ftp = self._ftp_acquire()
+                    self._ftp_upload_file(ftp, file_path, dest_file_path)
+
+                with sqlite_write_lock():
+                    conn = connect_db()
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        """UPDATE transfer_progress SET
+                               bytes_transferred = ?,
+                               total_bytes = ?,
+                               status = 'completed',
+                               timestamp = ?
+                           WHERE task_id = ? AND file_path = ?""",
+                        (
+                            total_bytes,
+                            total_bytes,
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            self.task_id,
+                            file_path,
+                        ),
+                    )
+                    conn.commit()
+                    conn.close()
                 return True, "FTP 传送成功"
 
             # 分块传输文件（本地）
-            buffer_size = 65536  # 64KB
+            buffer_size = self._copy_buffer_bytes
+            last_db_flush_bytes = bytes_transferred
                 
             with open(file_path, 'rb') as src, open(dest_file_path, 'ab') as dst:
                 # 定位到上次中断的位置
@@ -1982,18 +2566,19 @@ class TransferWorker(QThread):
                     # 检查停止信号
                     if self.is_stopped:
                         # 保存当前进度
-                        conn = connect_db()
-                        cursor = conn.cursor()
-                        cursor.execute('''UPDATE transfer_progress SET 
-                                            bytes_transferred = ?, 
-                                            status = 'paused',
-                                            timestamp = ? 
-                                          WHERE task_id = ? AND file_path = ?''',
-                                        (bytes_transferred, 
-                                         datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                         self.task_id, file_path))
-                        conn.commit()
-                        conn.close()
+                        with sqlite_write_lock():
+                            conn = connect_db()
+                            cursor = conn.cursor()
+                            cursor.execute('''UPDATE transfer_progress SET 
+                                                bytes_transferred = ?, 
+                                                status = 'paused',
+                                                timestamp = ? 
+                                              WHERE task_id = ? AND file_path = ?''',
+                                            (bytes_transferred, 
+                                             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                             self.task_id, file_path))
+                            conn.commit()
+                            conn.close()
                         return False, "任务被停止，已保存进度"
                     
                     # 检查暂停信号
@@ -2009,39 +2594,48 @@ class TransferWorker(QThread):
                     dst.write(chunk)
                     bytes_transferred += len(chunk)
                     
-                    # 每传输1MB更新一次进度记录
-                    if bytes_transferred % (1024 * 1024) == 0:
-                        conn = connect_db()
-                        cursor = conn.cursor()
-                        cursor.execute('''UPDATE transfer_progress SET 
-                                            bytes_transferred = ?, 
-                                            timestamp = ? 
-                                          WHERE task_id = ? AND file_path = ?''',
-                                        (bytes_transferred, 
-                                         datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                         self.task_id, file_path))
-                        conn.commit()
-                        conn.close()
+                    # 每传输约 1MB 更新一次进度记录
+                    if bytes_transferred - last_db_flush_bytes >= (1024 * 1024):
+                        last_db_flush_bytes = bytes_transferred
+                        with sqlite_write_lock():
+                            conn = connect_db()
+                            cursor = conn.cursor()
+                            cursor.execute('''UPDATE transfer_progress SET 
+                                                bytes_transferred = ?, 
+                                                timestamp = ? 
+                                              WHERE task_id = ? AND file_path = ?''',
+                                            (bytes_transferred, 
+                                             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                             self.task_id, file_path))
+                            conn.commit()
+                            conn.close()
                     
-                    # 发送进度更新
                     progress_text = f"{bytes_transferred}/{total_bytes}"
-                    self.progress.emit(file_path, "progress", progress_text, str(self.task_id))
+                    self._emit_progress_throttled(
+                        file_path, "progress", progress_text, self.task_id
+                    )
             
-            # 传输完成，更新进度记录
-            conn = connect_db()
-            cursor = conn.cursor()
-            cursor.execute('''UPDATE transfer_progress SET 
-                                bytes_transferred = ?, 
-                                total_bytes = ?, 
-                                status = 'completed',
-                                timestamp = ? 
-                              WHERE task_id = ? AND file_path = ?''',
-                            (bytes_transferred, total_bytes, 
-                             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                             self.task_id, file_path))
-            conn.commit()
-            conn.close()
-            
+            with sqlite_write_lock():
+                conn = connect_db()
+                cursor = conn.cursor()
+                cursor.execute(
+                    """UPDATE transfer_progress SET
+                            bytes_transferred = ?,
+                            total_bytes = ?,
+                            status = 'completed',
+                            timestamp = ?
+                          WHERE task_id = ? AND file_path = ?""",
+                    (
+                        bytes_transferred,
+                        total_bytes,
+                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        self.task_id,
+                        file_path,
+                    ),
+                )
+                conn.commit()
+                conn.close()
+
             # 手动复制修改时间，保持文件的时间戳（仅本地路径需要）
             if not is_ftp:
                 source_stat = os.stat(file_path)
@@ -2051,17 +2645,22 @@ class TransferWorker(QThread):
         except Exception as e:
             # 保存当前进度
             try:
-                import sqlite3
-                conn = connect_db()
-                cursor = conn.cursor()
-                cursor.execute('''UPDATE transfer_progress SET 
-                                    status = 'error',
-                                    timestamp = ? 
-                                  WHERE task_id = ? AND file_path = ?''',
-                                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                 self.task_id, file_path))
-                conn.commit()
-                conn.close()
+                with sqlite_write_lock():
+                    conn = connect_db()
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        """UPDATE transfer_progress SET
+                                status = 'error',
+                                timestamp = ?
+                              WHERE task_id = ? AND file_path = ?""",
+                        (
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            self.task_id,
+                            file_path,
+                        ),
+                    )
+                    conn.commit()
+                    conn.close()
             except Exception as save_e:
                 self.log_signal.emit(f"保存传输进度出错: {save_e}")
             
@@ -3094,6 +3693,7 @@ class DataTransferApp(QMainWindow):
 
         # 创建一个列表来跟踪所有正在运行的worker，防止被垃圾回收
         self.running_workers = []
+        self._transfer_worker_queue = []
         self._missing_first_seen = {}
         self._missing_timer = None
         # 实时监控：已见文件与待传队列（按任务）
@@ -3155,6 +3755,12 @@ class DataTransferApp(QMainWindow):
         
         # 检查是否需要在开机启动时最小化到后台
         self.check_autostart_minimize()
+
+        # 自启互斥：注册表开机自启 vs Windows 计划任务（避免登录时多开）
+        try:
+            QTimer.singleShot(2500, lambda: self._reconcile_autostart_exclusive("startup"))
+        except Exception:
+            pass
 
         # 日志空间预警：启动后异步检查，避免影响启动速度
         try:
@@ -3493,11 +4099,18 @@ class DataTransferApp(QMainWindow):
         return True
 
     def _verify_live_authorization_code(self, deploy_anchor: str, auth_code: str) -> bool:
-        """若终端误放 issuer secret，可直接校验；正常部署应依赖 pending（不含 issuer secret）。"""
+        """若终端存在 issuer secret，可做 HMAC 校验；纯 exe 部署无密钥时返回 False，改密依赖 pending。"""
         sec = self._issuer_authorization_secret()
         if not sec:
             return False
         return _authorization_code_valid_for_anchor(auth_code, deploy_anchor, sec, datetime.now())
+
+    @staticmethod
+    def _authorization_code_format_ok(auth_code: str) -> bool:
+        c = (auth_code or "").strip().upper()
+        if not c or len(c) > 10:
+            return False
+        return all(ch in _DEPLOY_ANCHOR_ALPHABET for ch in c)
     
     def _get_db_connection(self):
         """获取数据库连接，如果连接已关闭则重新连接"""
@@ -4310,7 +4923,7 @@ class DataTransferApp(QMainWindow):
 
             tip = QLabel(
                 "① 将锚码提供给授权方，获取授权码（30分钟内有效；过期则重新获取授权码）。\n"
-                "② 将授权码粘贴到下方并点击“导入授权”。\n"
+                "② 将授权码粘贴到下方并点击“导入授权”（部署端仅需 exe，无需密钥文件）。\n"
                 "③ 修改管理员密码：填写新密码/确认新密码后点击“修改管理员密码”。"
             )
             tip.setWordWrap(True)
@@ -4436,21 +5049,30 @@ class DataTransferApp(QMainWindow):
                 if len(an) != 8:
                     QMessageBox.warning(dlg, "提示", "锚码无效，请先刷新锚码。")
                     return
-                if not ac or len(ac) > 10:
-                    QMessageBox.warning(dlg, "提示", "授权码应为 10 位以内的明文。")
+                if not self._authorization_code_format_ok(ac):
+                    QMessageBox.warning(dlg, "提示", "授权码应为 10 位以内的合法字符。")
                     return
                 sec = self._issuer_authorization_secret()
-                if sec and _authorization_code_valid_for_anchor(ac, an, sec, datetime.now()):
-                    self._store_pending_admin_auth(an, ac, minutes_valid=30)
-                    QMessageBox.information(dlg, "成功", "授权已导入（30分钟有效）。")
-                    _refresh_pending_label()
+                if sec:
+                    if _authorization_code_valid_for_anchor(ac, an, sec, datetime.now()):
+                        self._store_pending_admin_auth(an, ac, minutes_valid=30)
+                        QMessageBox.information(dlg, "成功", "授权已校验并导入（30分钟有效）。")
+                        _refresh_pending_label()
+                        return
+                    QMessageBox.warning(
+                        dlg,
+                        "失败",
+                        "授权码与当前锚码/时间不匹配，请核对授权方密钥与锚码是否一致。",
+                    )
                     return
-                if self._verify_live_authorization_code(an, ac):
-                    self._store_pending_admin_auth(an, ac, minutes_valid=30)
-                    QMessageBox.information(dlg, "成功", "授权已校验并导入（30分钟有效）。")
-                    _refresh_pending_label()
-                    return
-                QMessageBox.warning(dlg, "失败", "授权码与当前锚码/时间不匹配，或本机未配置签发校验。")
+                # 方案 A：纯 exe 部署无 issuer secret，记录 pending，改密时与当前锚码+授权码一致
+                self._store_pending_admin_auth(an, ac, minutes_valid=30)
+                QMessageBox.information(
+                    dlg,
+                    "成功",
+                    "授权已导入（30分钟有效）。请确认该码由授权方根据当前锚码签发。",
+                )
+                _refresh_pending_label()
 
             def _do_change_password():
                 p1 = new1.text()
@@ -4467,11 +5089,14 @@ class DataTransferApp(QMainWindow):
                     authorized = True
 
                 if not authorized:
-                    QMessageBox.warning(
-                        dlg,
-                        "验证失败",
-                        "修改管理员密码需要：有效的 30 分钟授权（锚码+授权码）。",
-                    )
+                    if self._issuer_authorization_secret():
+                        fail_msg = "修改管理员密码需要：有效的 30 分钟授权（锚码+授权码），且须与授权方签发一致。"
+                    else:
+                        fail_msg = (
+                            "修改管理员密码需要：先点击「导入授权」，且当前锚码、授权码与导入时一致、"
+                            "未超过 30 分钟；锚码刷新后须重新向授权方获取授权码。"
+                        )
+                    QMessageBox.warning(dlg, "验证失败", fail_msg)
                     return
                 if not p1 or not p2:
                     QMessageBox.warning(dlg, "提示", "新密码不能为空。")
@@ -5381,14 +6006,27 @@ class DataTransferApp(QMainWindow):
                 return
             cur = conn.cursor()
             cur.execute(
-                "SELECT source_path, destination_path, file_filter, duplicate_handling, copy_mode, delete_source_after_transfer FROM tasks WHERE id=?",
+                """SELECT source_path, destination_path, file_filter, date_filter,
+                          start_date_filter, end_date_filter, duplicate_handling, copy_mode,
+                          delete_source_after_transfer
+                   FROM tasks WHERE id=?""",
                 (task_id,),
             )
             row = cur.fetchone()
             if not row:
                 QMessageBox.warning(self, "提示", "未找到该任务。")
                 return
-            source_path, destination_path, file_filter, duplicate_handling, copy_mode, del_src = row
+            (
+                source_path,
+                destination_path,
+                file_filter,
+                date_filter_days,
+                start_date,
+                end_date,
+                repeat_handling,
+                copy_mode,
+                del_src,
+            ) = row
         except Exception as e:
             logger.error("transfer_specified_files: %s", e, exc_info=True)
             QMessageBox.critical(self, "错误", str(e))
@@ -5416,42 +6054,38 @@ class DataTransferApp(QMainWindow):
             cmp_timeout, sample_kb = 20, 64
 
         worker = TransferWorker(
-            task_id=task_id,
-            source_path=source_path,
-            destination_path=destination_path,
-            file_filter=file_filter,
-            duplicate_handling=duplicate_handling or "skip",
-            date_filter=-1,
-            start_date_filter=None,
-            end_date_filter=None,
-            copy_mode=copy_mode or "keep_structure",
-            delete_source_after_transfer=del_src or 0,
-            content_compare_timeout_sec=cmp_timeout,
-            content_compare_sample_kb=sample_kb,
-            realtime_debounce_ms=debounce_ms,
-            realtime_stable_seconds=stable_sec,
-            override_files=list(files),
+            task_id,
+            source_path,
+            destination_path,
+            file_filter,
+            int(date_filter_days) if date_filter_days is not None else -1,
+            start_date,
+            end_date,
+            repeat_handling or "skip",
+            copy_mode or "keep_structure",
+            del_src or 0,
+            cmp_timeout,
+            sample_kb,
+            debounce_ms,
+            stable_sec,
+            list(files),
+            **self._transfer_perf_kwargs(),
         )
-        worker.progress.connect(self.update_task_progress)
-        worker.finished.connect(self.on_task_finished)
-        self.threads.append(worker)
-        worker.start()
+        self._start_transfer_worker(worker)
     
     def setup_settings_tab(self):
         """设置设置标签页"""
-        # 检查设置标签页布局是否已存在
-        if not hasattr(self, 'settings_tab_layout') or self.settings_tab_layout is None:
+        if not hasattr(self, "settings_tab_layout") or self.settings_tab_layout is None:
             self._setup_settings_tab_layout()
             self._setup_login_section()
             self._setup_user_info_section()
             self._setup_password_section()
+            self._setup_transfer_perf_section()
             self._setup_config_management_section()
         else:
-            # 布局已存在，只更新配置管理部分的权限
-            # 移除旧的配置管理部分
             self._remove_config_management_section()
-            # 重新创建配置管理部分，使用最新的权限
             self._setup_config_management_section()
+            self._apply_settings_admin_permissions()
         
     def _remove_config_management_section(self):
         """移除配置管理部分"""
@@ -5485,6 +6119,8 @@ class DataTransferApp(QMainWindow):
 
         self.settings_tab_layout = QVBoxLayout(self.settings_scroll_content)
         self.settings_tab_layout.setAlignment(Qt.AlignTop)
+        self.settings_tab_layout.setContentsMargins(16, 12, 16, 16)
+        self.settings_tab_layout.setSpacing(10)
     
     def _setup_login_section(self):
         """设置用户登录/登出区域"""
@@ -5543,6 +6179,10 @@ class DataTransferApp(QMainWindow):
         self.user_info_widget = QWidget()
         self.user_info_widget.setLayout(self.user_info_layout)
         self.user_info_widget.setVisible(True)
+        self.user_info_widget.setStyleSheet(
+            "QWidget { background-color: #fafafa; border: 1px solid #e0e0e0;"
+            " border-radius: 4px; padding: 4px 8px; }"
+        )
         
         self.settings_tab_layout.addWidget(self.user_info_widget)
     
@@ -5580,11 +6220,163 @@ class DataTransferApp(QMainWindow):
                 self.old_pass_edit.setFocus()
         except Exception as e:
             logger.debug("_toggle_password_group_visible: %s", e)
+
+    def _setup_transfer_perf_section(self):
+        """传送性能快捷配置（仅初始化一次，避免登录刷新时重复创建）。"""
+        if getattr(self, "_transfer_perf_section_built", False):
+            return
+
+        perf_quick_group = QGroupBox("传送性能快捷配置")
+        perf_quick_layout = QVBoxLayout(perf_quick_group)
+        perf_quick_layout.setSpacing(8)
+
+        preset_grid = QGridLayout()
+        preset_grid.setHorizontalSpacing(16)
+        preset_grid.setVerticalSpacing(6)
+        self._transfer_perf_preset_radios = {}
+        self._transfer_perf_preset_button_group = QButtonGroup(perf_quick_group)
+        for idx, (pid, label) in enumerate(
+            (
+                ("small", "小文件优先"),
+                ("medium", "中文件均衡"),
+                ("large", "大文件优先"),
+                ("custom", "自定义"),
+            )
+        ):
+            rb = QRadioButton(label)
+            self._transfer_perf_preset_radios[pid] = rb
+            self._transfer_perf_preset_button_group.addButton(rb)
+            preset_grid.addWidget(rb, idx // 2, idx % 2)
+            rb.toggled.connect(
+                lambda checked, p=pid: checked and self._on_transfer_perf_preset_selected(p)
+            )
+        perf_quick_layout.addLayout(preset_grid)
+
+        self.transfer_perf_preset_hint = QLabel("")
+        self.transfer_perf_preset_hint.setWordWrap(True)
+        self.transfer_perf_preset_hint.setStyleSheet(_SETTINGS_HINT_STYLE)
+        perf_quick_layout.addWidget(self.transfer_perf_preset_hint)
+
+        self.transfer_perf_preset_summary = QLabel("")
+        self.transfer_perf_preset_summary.setWordWrap(True)
+        self.transfer_perf_preset_summary.setStyleSheet(_SETTINGS_SUMMARY_STYLE)
+        perf_quick_layout.addWidget(self.transfer_perf_preset_summary)
+
+        self.settings_tab_layout.addWidget(perf_quick_group)
+
+        perf_detail_group = QGroupBox("性能详细参数")
+        perf_detail_group.setCheckable(True)
+        perf_detail_group.setChecked(False)
+        perf_detail_layout = QVBoxLayout(perf_detail_group)
+        perf_detail_form = QFormLayout()
+        perf_detail_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        perf_detail_form.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
+        perf_detail_form.setHorizontalSpacing(12)
+        perf_detail_form.setVerticalSpacing(8)
+
+        self.max_concurrent_tasks_spin = QSpinBox()
+        self.max_concurrent_tasks_spin.setRange(1, 50)
+        self.max_concurrent_tasks_spin.setValue(1)
+        self.max_concurrent_tasks_spin.setMinimumWidth(100)
+        perf_detail_form.addRow("最大同时运行:", self.max_concurrent_tasks_spin)
+
+        self.transfer_copy_buffer_kb_spin = QSpinBox()
+        self.transfer_copy_buffer_kb_spin.setRange(64, 8192)
+        self.transfer_copy_buffer_kb_spin.setSingleStep(256)
+        self.transfer_copy_buffer_kb_spin.setValue(int(DEFAULT_TRANSFER_COPY_BUFFER_KB))
+        self.transfer_copy_buffer_kb_spin.setSuffix(" KB")
+        self.transfer_copy_buffer_kb_spin.setMinimumWidth(100)
+        perf_detail_form.addRow("复制块大小:", self.transfer_copy_buffer_kb_spin)
+
+        self.transfer_progress_emit_ms_spin = QSpinBox()
+        self.transfer_progress_emit_ms_spin.setRange(100, 2000)
+        self.transfer_progress_emit_ms_spin.setSingleStep(50)
+        self.transfer_progress_emit_ms_spin.setValue(int(DEFAULT_TRANSFER_PROGRESS_EMIT_MS))
+        self.transfer_progress_emit_ms_spin.setSuffix(" ms")
+        self.transfer_progress_emit_ms_spin.setMinimumWidth(100)
+        perf_detail_form.addRow("进度刷新节流:", self.transfer_progress_emit_ms_spin)
+
+        self.transfer_parallel_files_spin = QSpinBox()
+        self.transfer_parallel_files_spin.setRange(1, 4)
+        self.transfer_parallel_files_spin.setValue(int(DEFAULT_TRANSFER_PARALLEL_FILES))
+        self.transfer_parallel_files_spin.setMinimumWidth(100)
+        perf_detail_form.addRow("单任务并行文件数:", self.transfer_parallel_files_spin)
+
+        self.realtime_stable_seconds_spin = QSpinBox()
+        self.realtime_stable_seconds_spin.setRange(0, 3600)
+        self.realtime_stable_seconds_spin.setValue(2)
+        self.realtime_stable_seconds_spin.setSuffix(" s")
+        self.realtime_stable_seconds_spin.setMinimumWidth(100)
+        perf_detail_form.addRow("文件稳定等待:", self.realtime_stable_seconds_spin)
+
+        perf_detail_hint = QLabel(
+            "批量传送历史文件时建议稳定等待为 0；仅「边生成边传」的实时监控任务可适当加大。"
+        )
+        perf_detail_hint.setWordWrap(True)
+        perf_detail_hint.setStyleSheet(_SETTINGS_HINT_STYLE)
+        perf_detail_layout.addLayout(perf_detail_form)
+        perf_detail_layout.addWidget(perf_detail_hint)
+
+        perf_detail_group.toggled.connect(
+            lambda checked: _set_group_layout_visible(perf_detail_layout, checked)
+        )
+        _set_group_layout_visible(perf_detail_layout, perf_detail_group.isChecked())
+        self.settings_tab_layout.addWidget(perf_detail_group)
+
+        self._applying_transfer_perf_preset = False
+        self._transfer_perf_section_built = True
+
+        if not getattr(self, "_transfer_perf_signals_connected", False):
+            self.max_concurrent_tasks_spin.valueChanged.connect(self._on_transfer_perf_detail_changed)
+            self.transfer_copy_buffer_kb_spin.valueChanged.connect(self._on_transfer_perf_detail_changed)
+            self.transfer_progress_emit_ms_spin.valueChanged.connect(self._on_transfer_perf_detail_changed)
+            self.transfer_parallel_files_spin.valueChanged.connect(self._on_transfer_perf_detail_changed)
+            self.realtime_stable_seconds_spin.valueChanged.connect(self._on_transfer_perf_detail_changed)
+            self._transfer_perf_signals_connected = True
+
+    def _apply_settings_admin_permissions(self):
+        """刷新设置页管理员可编辑权限（登录/登出后调用）。"""
+        is_admin = self.current_user_role == "admin"
+        for name in (
+            "auto_login_checkbox",
+            "require_password_close",
+            "enable_data_transfer_app_file_log_checkbox",
+            "autostart_enabled",
+            "autostart_minimize",
+        ):
+            w = getattr(self, name, None)
+            if w is not None:
+                w.setEnabled(is_admin)
+        for w in getattr(self, "_transfer_perf_preset_radios", {}).values():
+            w.setEnabled(is_admin)
+        for name in (
+            "max_concurrent_tasks_spin",
+            "transfer_copy_buffer_kb_spin",
+            "transfer_progress_emit_ms_spin",
+            "transfer_parallel_files_spin",
+            "realtime_stable_seconds_spin",
+            "transfer_logs_max_rows_spin",
+            "ui_log_max_lines_spin",
+            "ui_log_flush_interval_ms_spin",
+            "realtime_pending_max_files_spin",
+            "realtime_seen_max_keys_spin",
+            "update_source_path_edit",
+            "realtime_debounce_ms_spin",
+            "missing_check_interval_sec_spin",
+            "missing_fill_mode_combo",
+            "pre_fill_kill_processes_edit",
+            "win_task_register_btn",
+            "win_task_unregister_btn",
+        ):
+            w = getattr(self, name, None)
+            if w is not None:
+                w.setEnabled(is_admin)
     
     def _setup_config_management_section(self):
         """设置配置文件管理部分"""
         config_group = QGroupBox("配置文件管理")
         config_layout = QVBoxLayout(config_group)
+        config_layout.setSpacing(8)
 
         # 当前配置文件显示（对齐参考图）
         current_layout = QHBoxLayout()
@@ -5673,17 +6465,6 @@ class DataTransferApp(QMainWindow):
         ftp_layout.addRow("端口:", self.ftp_port_edit)
         ftp_layout.addRow("用户名:", self.ftp_username_edit)
         ftp_layout.addRow("密码:", self.ftp_password_edit)
-
-        def _set_group_layout_visible(layout, visible):
-            for i in range(layout.count()):
-                item = layout.itemAt(i)
-                w = item.widget()
-                if w is not None:
-                    w.setVisible(visible)
-                else:
-                    sub = item.layout()
-                    if sub is not None:
-                        _set_group_layout_visible(sub, visible)
 
         ftp_group.toggled.connect(lambda checked: _set_group_layout_visible(ftp_layout, checked))
         _set_group_layout_visible(ftp_layout, ftp_group.isChecked())
@@ -5803,12 +6584,13 @@ class DataTransferApp(QMainWindow):
             self._migrate_legacy_network_config_to_credentials_if_needed()
         except Exception as e:
             logger.warning("_migrate_legacy_network_config_to_credentials_if_needed 失败（已忽略）: %s", e)
-        
+
         # 添加其他设置
         other_group = QGroupBox("其他设置")
         other_group.setCheckable(True)
         other_group.setChecked(False)
         other_layout = QVBoxLayout(other_group)
+        other_layout.setSpacing(8)
         
         # 选项（对齐参考图）
         options_row1 = QHBoxLayout()
@@ -5828,15 +6610,18 @@ class DataTransferApp(QMainWindow):
         options_row2.addWidget(self.autostart_minimize)
         options_row2.addStretch()
         other_layout.addLayout(options_row2)
+        autostart_mutex_tip = QLabel(
+            "与下方「Windows计划任务」二选一；若同时开启，程序将自动只保留计划任务（含看门狗）。"
+        )
+        autostart_mutex_tip.setWordWrap(True)
+        autostart_mutex_tip.setStyleSheet(_SETTINGS_HINT_STYLE)
+        other_layout.addWidget(autostart_mutex_tip)
 
-        # 参数区（对齐参考图的数值项）
+        # 其他高级参数（日志、实时队列、缺失补充等）
         params_form = QFormLayout()
-        self.max_concurrent_tasks_spin = QSpinBox()
-        self.max_concurrent_tasks_spin.setRange(1, 50)
-        self.max_concurrent_tasks_spin.setValue(1)
-        params_form.addRow("最大同时运行:", self.max_concurrent_tasks_spin)
-
-        # 长期运行稳定性参数（可调优）
+        params_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        params_form.setHorizontalSpacing(12)
+        params_form.setVerticalSpacing(8)
         self.transfer_logs_max_rows_spin = QSpinBox()
         self.transfer_logs_max_rows_spin.setRange(10000, 2000000)
         self.transfer_logs_max_rows_spin.setSingleStep(10000)
@@ -5878,14 +6663,9 @@ class DataTransferApp(QMainWindow):
         self.realtime_debounce_ms_spin.setValue(500)
         realtime_layout.addWidget(QLabel("去抖(ms)"))
         realtime_layout.addWidget(self.realtime_debounce_ms_spin)
-        self.realtime_stable_seconds_spin = QSpinBox()
-        self.realtime_stable_seconds_spin.setRange(0, 3600)
-        self.realtime_stable_seconds_spin.setValue(2)
-        realtime_layout.addWidget(QLabel("稳定(s)"))
-        realtime_layout.addWidget(self.realtime_stable_seconds_spin)
         realtime_widget = QWidget()
         realtime_widget.setLayout(realtime_layout)
-        params_form.addRow("实时传送:", realtime_widget)
+        params_form.addRow("实时传送去抖:", realtime_widget)
 
         missing_layout = QHBoxLayout()
         self.missing_check_interval_sec_spin = QSpinBox()
@@ -5909,25 +6689,7 @@ class DataTransferApp(QMainWindow):
         params_widget.setLayout(params_form)
         other_layout.addWidget(params_widget)
         
-        # 检查是否为管理员，普通用户不能编辑这些设置
-        is_admin = self.current_user_role == 'admin'
-        self.auto_login_checkbox.setEnabled(is_admin)
-        self.require_password_close.setEnabled(is_admin)
-        self.enable_data_transfer_app_file_log_checkbox.setEnabled(is_admin)
-        self.autostart_enabled.setEnabled(is_admin)
-        self.autostart_minimize.setEnabled(is_admin)
-        self.max_concurrent_tasks_spin.setEnabled(is_admin)
-        self.transfer_logs_max_rows_spin.setEnabled(is_admin)
-        self.ui_log_max_lines_spin.setEnabled(is_admin)
-        self.ui_log_flush_interval_ms_spin.setEnabled(is_admin)
-        self.realtime_pending_max_files_spin.setEnabled(is_admin)
-        self.realtime_seen_max_keys_spin.setEnabled(is_admin)
-        self.update_source_path_edit.setEnabled(is_admin)
-        self.realtime_debounce_ms_spin.setEnabled(is_admin)
-        self.realtime_stable_seconds_spin.setEnabled(is_admin)
-        self.missing_check_interval_sec_spin.setEnabled(is_admin)
-        self.missing_fill_mode_combo.setEnabled(is_admin)
-        self.pre_fill_kill_processes_edit.setEnabled(is_admin)
+        self._apply_settings_admin_permissions()
         
         other_group.toggled.connect(lambda checked: _set_group_layout_visible(other_layout, checked))
         _set_group_layout_visible(other_layout, other_group.isChecked())
@@ -5936,16 +6698,18 @@ class DataTransferApp(QMainWindow):
         # Windows 计划任务（按参考图）
         win_group = QGroupBox("Windows计划任务")
         win_layout = QVBoxLayout(win_group)
-        win_tip = QLabel("将启用的定时任务注册到 Windows 计划任务中，电脑休眠后也能可能执行。")
+        win_tip = QLabel(
+            "登录时自动启动主程序与看门狗。与「开机自动启动」二选一；"
+            "注册计划任务后将自动关闭注册表自启，避免登录时启动两次。"
+        )
         win_tip.setWordWrap(True)
+        win_tip.setStyleSheet(_SETTINGS_HINT_STYLE)
         win_layout.addWidget(win_tip)
         win_btns = QHBoxLayout()
         self.win_task_register_btn = QPushButton("注册到Windows计划任务")
         self.win_task_unregister_btn = QPushButton("从Windows计划任务注销")
         self.win_task_register_btn.clicked.connect(self.register_windows_scheduled_task)
         self.win_task_unregister_btn.clicked.connect(self.unregister_windows_scheduled_task)
-        self.win_task_register_btn.setEnabled(is_admin)
-        self.win_task_unregister_btn.setEnabled(is_admin)
         win_btns.addWidget(self.win_task_register_btn)
         win_btns.addWidget(self.win_task_unregister_btn)
         win_btns.addStretch()
@@ -5964,24 +6728,23 @@ class DataTransferApp(QMainWindow):
         self._load_settings()
         self._load_network_path_config()
         
-        # 连接信号
-        self.require_password_close.stateChanged.connect(self._save_settings)
-        self.enable_data_transfer_app_file_log_checkbox.stateChanged.connect(self._save_settings)
-        self.autostart_enabled.stateChanged.connect(self._toggle_autostart)
-        self.autostart_minimize.stateChanged.connect(self._save_settings)
-        self.auto_login_checkbox.stateChanged.connect(self._save_settings)
-        self.max_concurrent_tasks_spin.valueChanged.connect(lambda _: self._save_settings(0))
-        self.transfer_logs_max_rows_spin.valueChanged.connect(lambda _: self._save_settings(0))
-        self.ui_log_max_lines_spin.valueChanged.connect(lambda _: self._save_settings(0))
-        self.ui_log_flush_interval_ms_spin.valueChanged.connect(lambda _: self._save_settings(0))
-        self.realtime_pending_max_files_spin.valueChanged.connect(lambda _: self._save_settings(0))
-        self.realtime_seen_max_keys_spin.valueChanged.connect(lambda _: self._save_settings(0))
-        self.update_source_path_edit.editingFinished.connect(lambda: self._save_settings(0))
-        self.realtime_debounce_ms_spin.valueChanged.connect(lambda _: self._save_settings(0))
-        self.realtime_stable_seconds_spin.valueChanged.connect(lambda _: self._save_settings(0))
-        self.missing_check_interval_sec_spin.valueChanged.connect(lambda _: self._save_settings(0))
-        self.missing_fill_mode_combo.currentIndexChanged.connect(lambda _: self._save_settings(0))
-        self.pre_fill_kill_processes_edit.editingFinished.connect(lambda: self._save_settings(0))
+        if not getattr(self, "_settings_signals_connected", False):
+            self.require_password_close.stateChanged.connect(self._save_settings)
+            self.enable_data_transfer_app_file_log_checkbox.stateChanged.connect(self._save_settings)
+            self.autostart_enabled.stateChanged.connect(self._toggle_autostart)
+            self.autostart_minimize.stateChanged.connect(self._save_settings)
+            self.auto_login_checkbox.stateChanged.connect(self._save_settings)
+            self.transfer_logs_max_rows_spin.valueChanged.connect(lambda _: self._save_settings(0))
+            self.ui_log_max_lines_spin.valueChanged.connect(lambda _: self._save_settings(0))
+            self.ui_log_flush_interval_ms_spin.valueChanged.connect(lambda _: self._save_settings(0))
+            self.realtime_pending_max_files_spin.valueChanged.connect(lambda _: self._save_settings(0))
+            self.realtime_seen_max_keys_spin.valueChanged.connect(lambda _: self._save_settings(0))
+            self.update_source_path_edit.editingFinished.connect(lambda: self._save_settings(0))
+            self.realtime_debounce_ms_spin.valueChanged.connect(lambda _: self._save_settings(0))
+            self.missing_check_interval_sec_spin.valueChanged.connect(lambda _: self._save_settings(0))
+            self.missing_fill_mode_combo.currentIndexChanged.connect(lambda _: self._save_settings(0))
+            self.pre_fill_kill_processes_edit.editingFinished.connect(lambda: self._save_settings(0))
+            self._settings_signals_connected = True
     
     def _load_config_list(self):
         """加载配置文件列表"""
@@ -6010,6 +6773,15 @@ class DataTransferApp(QMainWindow):
 
             # 加载数值项
             self.max_concurrent_tasks_spin.setValue(self._settings_get_int("max_concurrent_tasks", 1))
+            self.transfer_copy_buffer_kb_spin.setValue(
+                self._settings_get_int("transfer_copy_buffer_kb", int(DEFAULT_TRANSFER_COPY_BUFFER_KB))
+            )
+            self.transfer_progress_emit_ms_spin.setValue(
+                self._settings_get_int("transfer_progress_emit_ms", int(DEFAULT_TRANSFER_PROGRESS_EMIT_MS))
+            )
+            self.transfer_parallel_files_spin.setValue(
+                self._settings_get_int("transfer_parallel_files", int(DEFAULT_TRANSFER_PARALLEL_FILES))
+            )
             self.transfer_logs_max_rows_spin.setValue(self._settings_get_int("transfer_logs_max_rows", int(TRANSFER_LOGS_MAX_ROWS)))
             self.ui_log_max_lines_spin.setValue(self._settings_get_int("ui_log_max_lines", int(UI_REALTIME_LOG_MAX_LINES)))
             self.ui_log_flush_interval_ms_spin.setValue(self._settings_get_int("ui_log_flush_interval_ms", int(UI_LOG_FLUSH_INTERVAL_MS)))
@@ -6023,8 +6795,107 @@ class DataTransferApp(QMainWindow):
             idx = self.missing_fill_mode_combo.findText(mode)
             self.missing_fill_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
             self.pre_fill_kill_processes_edit.setText(self._settings_get_str("pre_fill_kill_processes", ""))
+            self._sync_transfer_perf_preset_ui()
         except Exception as e:
             logger.warning("_load_settings 异常（已忽略）: %s", e)
+    
+    def _transfer_perf_current_values(self):
+        return {
+            "max_concurrent_tasks": self.max_concurrent_tasks_spin.value(),
+            "transfer_copy_buffer_kb": self.transfer_copy_buffer_kb_spin.value(),
+            "transfer_progress_emit_ms": self.transfer_progress_emit_ms_spin.value(),
+            "transfer_parallel_files": self.transfer_parallel_files_spin.value(),
+            "realtime_stable_seconds": self.realtime_stable_seconds_spin.value(),
+        }
+
+    def _update_transfer_perf_summary_label(self):
+        v = self._transfer_perf_current_values()
+        self.transfer_perf_preset_summary.setText(
+            "当前：并行 {parallel} | 块 {buf} KB | 节流 {emit} ms | 稳定 {stable} s | 最大同时运行 {maxc}".format(
+                parallel=v["transfer_parallel_files"],
+                buf=v["transfer_copy_buffer_kb"],
+                emit=v["transfer_progress_emit_ms"],
+                stable=v["realtime_stable_seconds"],
+                maxc=v["max_concurrent_tasks"],
+            )
+        )
+
+    def _update_transfer_perf_hint(self, preset_id):
+        if preset_id == "custom":
+            self.transfer_perf_preset_hint.setText(
+                "自定义：可在下方「性能详细参数」中逐项调整；修改后将保持自定义。"
+            )
+            return
+        p = TRANSFER_PERF_PRESETS.get(preset_id)
+        if p:
+            self.transfer_perf_preset_hint.setText(p.get("hint", ""))
+
+    def _transfer_perf_set_preset_radio(self, preset_id):
+        rb = self._transfer_perf_preset_radios.get(preset_id)
+        if rb is None:
+            return
+        rb.blockSignals(True)
+        rb.setChecked(True)
+        rb.blockSignals(False)
+
+    def _apply_transfer_perf_preset(self, preset_id, save=True):
+        if preset_id == "custom":
+            self._update_transfer_perf_hint("custom")
+            self._update_transfer_perf_summary_label()
+            return
+        preset = TRANSFER_PERF_PRESETS.get(preset_id)
+        if not preset:
+            return
+        self._applying_transfer_perf_preset = True
+        try:
+            self.max_concurrent_tasks_spin.setValue(int(preset["max_concurrent_tasks"]))
+            self.transfer_copy_buffer_kb_spin.setValue(int(preset["transfer_copy_buffer_kb"]))
+            self.transfer_progress_emit_ms_spin.setValue(int(preset["transfer_progress_emit_ms"]))
+            self.transfer_parallel_files_spin.setValue(int(preset["transfer_parallel_files"]))
+            self.realtime_stable_seconds_spin.setValue(int(preset["realtime_stable_seconds"]))
+        finally:
+            self._applying_transfer_perf_preset = False
+        self._update_transfer_perf_hint(preset_id)
+        self._update_transfer_perf_summary_label()
+        if save:
+            self._settings_set_str(SETTINGS_TRANSFER_PERF_PRESET, preset_id)
+            self._save_settings(0)
+
+    def _on_transfer_perf_preset_selected(self, preset_id):
+        if preset_id == "custom":
+            self._update_transfer_perf_hint("custom")
+            self._update_transfer_perf_summary_label()
+            self._settings_set_str(SETTINGS_TRANSFER_PERF_PRESET, "custom")
+            return
+        self._apply_transfer_perf_preset(preset_id, save=True)
+
+    def _on_transfer_perf_detail_changed(self, _value=None):
+        if getattr(self, "_applying_transfer_perf_preset", False):
+            self._save_settings(0)
+            return
+        self._transfer_perf_set_preset_radio("custom")
+        self._update_transfer_perf_hint("custom")
+        self._update_transfer_perf_summary_label()
+        self._settings_set_str(SETTINGS_TRANSFER_PERF_PRESET, "custom")
+        self._save_settings(0)
+
+    def _sync_transfer_perf_preset_ui(self):
+        """加载设置后：按数值匹配档位并刷新摘要。"""
+        try:
+            values = self._transfer_perf_current_values()
+            detected = _detect_transfer_perf_preset(values)
+            stored = (self._settings_get_str(SETTINGS_TRANSFER_PERF_PRESET, "") or "").strip()
+            if detected != "custom":
+                preset_id = detected
+            elif stored in TRANSFER_PERF_PRESETS:
+                preset_id = stored
+            else:
+                preset_id = "custom"
+            self._transfer_perf_set_preset_radio(preset_id)
+            self._update_transfer_perf_hint(preset_id)
+            self._update_transfer_perf_summary_label()
+        except Exception as e:
+            logger.warning("_sync_transfer_perf_preset_ui 失败（已忽略）: %s", e)
     
     def _save_settings(self, state):
         """保存设置"""
@@ -6035,6 +6906,9 @@ class DataTransferApp(QMainWindow):
             self._settings_set_bool("auto_login", self.auto_login_checkbox.isChecked())
 
             self._settings_set_int("max_concurrent_tasks", self.max_concurrent_tasks_spin.value())
+            self._settings_set_int("transfer_copy_buffer_kb", self.transfer_copy_buffer_kb_spin.value())
+            self._settings_set_int("transfer_progress_emit_ms", self.transfer_progress_emit_ms_spin.value())
+            self._settings_set_int("transfer_parallel_files", self.transfer_parallel_files_spin.value())
             self._settings_set_int("transfer_logs_max_rows", self.transfer_logs_max_rows_spin.value())
             self._settings_set_int("ui_log_max_lines", self.ui_log_max_lines_spin.value())
             self._settings_set_int("ui_log_flush_interval_ms", self.ui_log_flush_interval_ms_spin.value())
@@ -6046,6 +6920,12 @@ class DataTransferApp(QMainWindow):
             self._settings_set_int("missing_check_interval_sec", self.missing_check_interval_sec_spin.value())
             self._settings_set_str("missing_fill_mode", self.missing_fill_mode_combo.currentText())
             self._settings_set_str("pre_fill_kill_processes", self.pre_fill_kill_processes_edit.text().strip())
+            pid = "custom"
+            for k, rb in getattr(self, "_transfer_perf_preset_radios", {}).items():
+                if rb.isChecked():
+                    pid = k
+                    break
+            self._settings_set_str(SETTINGS_TRANSFER_PERF_PRESET, pid)
         except Exception as e:
             logger.warning("_save_settings 异常（已忽略）: %s", e)
 
@@ -6275,15 +7155,12 @@ class DataTransferApp(QMainWindow):
                 debounce_ms,
                 stable_sec,
                 list(override_files) if override_files else None,
+                **self._transfer_perf_kwargs(),
             )
-            worker.progress.connect(self.update_task_progress)
-            worker.finished_signal.connect(self.on_task_finished)
-            worker.log_signal.connect(self.log)
-            self.running_workers.append(worker)
             if self.task_model:
                 self.task_model.set_task_progress(int(task_id), f"实时监控: {len(override_files)} 个")
             self.log(f"任务 '{task_name}' (ID: {task_id}) 实时监控触发：{len(override_files)} 个文件")
-            worker.start()
+            self._start_transfer_worker(worker)
         except Exception as e:
             logger.warning("_start_realtime_worker 失败（已忽略）: %s", e)
 
@@ -6444,15 +7321,12 @@ class DataTransferApp(QMainWindow):
                 debounce_ms,
                 stable_sec,
                 missing,
+                **self._transfer_perf_kwargs(),
             )
-            worker.progress.connect(self.update_task_progress)
-            worker.finished_signal.connect(self.on_task_finished)
-            worker.log_signal.connect(self.log)
-            self.running_workers.append(worker)
             if self.task_model:
                 self.task_model.set_task_progress(int(tid), f"补充缺失: {len(missing)} 个")
-            self.log(f"任务 '{tname}' (ID: {tid}) 目标缺失补充启动：{len(missing)} 个文件")
-            worker.start()
+            self.log(f"任务 '{tname}' (ID: {tid}) 目标缺失补充启动：{len(missing)} 个")
+            self._start_transfer_worker(worker)
         except Exception as e:
             logger.warning("_missing_fill_tick 异常（已忽略）: %s", e)
 
@@ -6473,6 +7347,87 @@ class DataTransferApp(QMainWindow):
             return int(self._settings_get_str(key, str(default)))
         except Exception:
             return default
+
+    def _transfer_perf_kwargs(self):
+        """从设置读取传送性能参数，供 TransferWorker 使用。"""
+        return {
+            "copy_buffer_kb": max(
+                64,
+                min(
+                    8192,
+                    self._settings_get_int(
+                        "transfer_copy_buffer_kb", int(DEFAULT_TRANSFER_COPY_BUFFER_KB)
+                    ),
+                ),
+            ),
+            "progress_emit_interval_ms": max(
+                100,
+                min(
+                    2000,
+                    self._settings_get_int(
+                        "transfer_progress_emit_ms", int(DEFAULT_TRANSFER_PROGRESS_EMIT_MS)
+                    ),
+                ),
+            ),
+            "parallel_files": max(
+                1,
+                min(
+                    4,
+                    self._settings_get_int(
+                        "transfer_parallel_files", int(DEFAULT_TRANSFER_PARALLEL_FILES)
+                    ),
+                ),
+            ),
+        }
+
+    def _count_running_workers(self):
+        """统计仍在运行的传送线程（并剔除已结束的引用）。"""
+        alive = []
+        for w in self.running_workers:
+            try:
+                if w is not None and w.isRunning():
+                    alive.append(w)
+            except Exception:
+                pass
+        self.running_workers = alive
+        return len(alive)
+
+    def _start_transfer_worker(self, worker):
+        """连接信号并启动 worker；超过最大同时运行数则入队。"""
+        worker.progress.connect(self.update_task_progress)
+        worker.finished_signal.connect(self.on_task_finished)
+        worker.log_signal.connect(self.log)
+        max_c = max(1, self._settings_get_int("max_concurrent_tasks", 1))
+        tid = int(worker.task_id)
+        if self._count_running_workers() >= max_c:
+            self._transfer_worker_queue.append(worker)
+            if self.task_model:
+                self.task_model.set_task_progress(tid, "排队中...")
+            self.log(
+                f"任务 {worker.task_id} 已排队（最大同时运行 {max_c}，当前已满）"
+            )
+            self._filter_tasks_by_upload_status()
+            return False
+        self.running_workers.append(worker)
+        if self.task_model:
+            self.task_model.set_task_progress(tid, "运行中...")
+        worker.start()
+        self._filter_tasks_by_upload_status()
+        return True
+
+    def _try_start_queued_transfer_workers(self):
+        """有空闲槽位时启动排队中的 worker。"""
+        if not self._transfer_worker_queue:
+            return
+        max_c = max(1, self._settings_get_int("max_concurrent_tasks", 1))
+        while self._transfer_worker_queue and self._count_running_workers() < max_c:
+            w = self._transfer_worker_queue.pop(0)
+            self.running_workers.append(w)
+            if self.task_model:
+                self.task_model.set_task_progress(int(w.task_id), "运行中...")
+            w.start()
+            self.log(f"任务 {w.task_id} 从队列启动")
+        self._filter_tasks_by_upload_status()
 
     def _settings_get_bool(self, key, default=False):
         v = self._settings_get_str(key, "1" if default else "0")
@@ -7149,25 +8104,133 @@ class DataTransferApp(QMainWindow):
             logger.debug("_tray_exit_app: %s", e)
         
     def _toggle_autostart(self, state):
-        """切换开机自启状态"""
+        """切换开机自启状态（与 Windows 计划任务互斥）。"""
+        is_enabled = state == Qt.Checked
+        if is_enabled and _is_windows_scheduled_task_registered():
+            ans = QMessageBox.question(
+                self,
+                "自启方式互斥",
+                "已注册 Windows 计划任务（含看门狗）。\n\n"
+                "开启「开机自动启动」将自动注销计划任务，仅保留注册表自启。\n\n是否继续？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                self.autostart_enabled.blockSignals(True)
+                self.autostart_enabled.setChecked(False)
+                self.autostart_enabled.blockSignals(False)
+                return
+            ok, err = self._unregister_windows_scheduled_task_silent()
+            if not ok:
+                QMessageBox.warning(
+                    self,
+                    "提示",
+                    "注销 Windows 计划任务未完全成功：%s\n已取消开启注册表自启。" % (err or "未知错误"),
+                )
+                self.autostart_enabled.blockSignals(True)
+                self.autostart_enabled.setChecked(False)
+                self.autostart_enabled.blockSignals(False)
+                return
+            self.log("已注销 Windows 计划任务，改用注册表开机自启。")
+
         if not self.conn:
             self.conn = connect_db()
         cursor = self.conn.cursor()
-        
-        is_enabled = state == Qt.Checked
-        value = '1' if is_enabled else '0'
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", 
-                       ('autostart_enabled', value))
+
+        value = "1" if is_enabled else "0"
+        cursor.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+            ("autostart_enabled", value),
+        )
         self.conn.commit()
-        
-        # 根据状态添加或移除开机自启项
+
         if is_enabled:
             self._add_autostart_entry()
         else:
             self._remove_autostart_entry()
 
+    def _disable_registry_autostart_silent(self, update_db=True):
+        """关闭注册表自启并同步 UI/数据库（不弹成功框）。"""
+        self._remove_autostart_entry(silent=True)
+        if update_db:
+            try:
+                if not self.conn:
+                    self.conn = connect_db()
+                self.conn.cursor().execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                    ("autostart_enabled", "0"),
+                )
+                self.conn.commit()
+            except Exception as e:
+                logger.warning("_disable_registry_autostart_silent db: %s", e)
+        if hasattr(self, "autostart_enabled"):
+            self.autostart_enabled.blockSignals(True)
+            self.autostart_enabled.setChecked(False)
+            self.autostart_enabled.blockSignals(False)
+
+    def _unregister_windows_scheduled_task_silent(self):
+        """注销计划任务（不弹成功框）。返回 (是否成功, 错误摘要)。"""
+        if sys.platform != "win32":
+            return True, ""
+        errors = []
+        for name in (self._windows_task_name(), self._windows_watchdog_task_name()):
+            try:
+                r = subprocess.run(
+                    ["schtasks", "/Delete", "/F", "/TN", name],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                if r.returncode == 0:
+                    continue
+                out = (r.stderr or r.stdout or "").lower()
+                if (
+                    "cannot find" in out
+                    or "找不到" in out
+                    or "does not exist" in out
+                ):
+                    continue
+                errors.append(
+                    "%s: %s"
+                    % (name, (r.stderr or r.stdout or "").strip() or r.returncode)
+                )
+            except Exception as e:
+                errors.append("%s: %s" % (name, e))
+        return (len(errors) == 0, "; ".join(errors))
+
+    def _reconcile_autostart_exclusive(self, source="startup"):
+        """
+        保证「注册表开机自启」与「Windows 计划任务」不同时生效。
+        两者并存时优先保留计划任务（含看门狗），关闭注册表自启。
+        """
+        if sys.platform != "win32":
+            return
+        reg_on = _is_registry_autostart_enabled()
+        task_on = _is_windows_scheduled_task_registered()
+        if not (reg_on and task_on):
+            return
+
+        if getattr(self, "current_user_role", None) != "admin":
+            self.log(
+                "警告：同时检测到注册表开机自启与 Windows 计划任务，请管理员登录后只保留一种。"
+            )
+            return
+
+        self._disable_registry_autostart_silent()
+        msg = (
+            "检测到同时启用了「开机自动启动」和 Windows 计划任务。\n\n"
+            "已自动关闭注册表自启，保留计划任务（含看门狗），"
+            "避免登录时启动多个实例、引发数据库锁冲突。"
+        )
+        self.log(msg.replace("\n\n", " "))
+        if source == "startup":
+            try:
+                QMessageBox.information(self, "自启方式已调整", msg)
+            except Exception:
+                pass
+
     def _windows_task_name(self):
-        return "DataTransferSoftware"
+        return _WINDOWS_TASK_MAIN_NAME
 
     def _windows_task_command(self):
         """构造 schtasks /TR 命令（兼容脚本运行与打包）。"""
@@ -7182,7 +8245,7 @@ class DataTransferApp(QMainWindow):
             return f"\"{sys.executable}\""
 
     def _windows_watchdog_task_name(self):
-        return self._windows_task_name() + "_Watchdog"
+        return _WINDOWS_TASK_WATCHDOG_NAME
 
     def _windows_watchdog_task_command(self):
         """schtasks /TR 命令：以 --watchdog 模式启动本程序。"""
@@ -7211,6 +8274,8 @@ class DataTransferApp(QMainWindow):
             wtr = self._windows_watchdog_task_command()
 
             # GUI 程序需要在用户会话中运行：使用 ONLOGON 更稳定（不会跑到 Session0）
+            tr = _wrap_schtasks_tr_for_app_dir(tr)
+            wtr = _wrap_schtasks_tr_for_app_dir(wtr)
             cmds = [
                 ["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", tn, "/TR", tr],
                 ["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", wtn, "/TR", wtr],
@@ -7222,7 +8287,20 @@ class DataTransferApp(QMainWindow):
                     QMessageBox.critical(self, "注册失败", msg)
                     return
 
-            QMessageBox.information(self, "成功", "已注册到 Windows 计划任务（主程序 + 看门狗）。")
+            extra = ""
+            if _is_registry_autostart_enabled() or self._settings_get_bool(
+                "autostart_enabled", False
+            ):
+                self._disable_registry_autostart_silent()
+                extra = (
+                    "\n\n已自动关闭「开机自动启动」（注册表），"
+                    "避免与计划任务重复登录启动。"
+                )
+            QMessageBox.information(
+                self,
+                "成功",
+                "已注册到 Windows 计划任务（主程序 + 看门狗）。" + extra,
+            )
         except Exception as e:
             QMessageBox.critical(self, "注册失败", str(e))
 
@@ -7232,18 +8310,10 @@ class DataTransferApp(QMainWindow):
             if sys.platform != "win32":
                 QMessageBox.warning(self, "不支持", "仅支持 Windows 系统。")
                 return
-            names = [self._windows_task_name(), self._windows_watchdog_task_name()]
-            for name in names:
-                cmd = ["schtasks", "/Delete", "/F", "/TN", name]
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-                if r.returncode != 0:
-                    # 如果任务不存在则忽略
-                    out = (r.stderr or r.stdout or "").lower()
-                    if "cannot find" in out or "找不到" in out or "does not exist" in out:
-                        continue
-                    msg = (r.stderr or r.stdout or "").strip() or f"返回码: {r.returncode}"
-                    QMessageBox.critical(self, "注销失败", msg)
-                    return
+            ok, err = self._unregister_windows_scheduled_task_silent()
+            if not ok:
+                QMessageBox.critical(self, "注销失败", err or "未知错误")
+                return
             QMessageBox.information(self, "成功", "已从 Windows 计划任务注销（主程序 + 看门狗）。")
         except Exception as e:
             QMessageBox.critical(self, "注销失败", str(e))
@@ -7451,78 +8521,197 @@ class DataTransferApp(QMainWindow):
             logger.error(f"Unexpected error in _save_tasks_to_file: {e}", exc_info=True)
             QMessageBox.critical(self, "错误", f"保存配置文件时发生意外错误: {e}")
     
+    def _delete_task_related_rows(self, cursor, task_id=None):
+        """删除任务前先清子表，避免 transfer_logs 外键导致 FOREIGN KEY constraint failed。"""
+        if task_id is None:
+            cursor.execute("DELETE FROM transfer_logs")
+            cursor.execute("DELETE FROM transfer_progress")
+            cursor.execute("DELETE FROM tasks")
+        else:
+            cursor.execute("DELETE FROM transfer_logs WHERE task_id = ?", (int(task_id),))
+            cursor.execute("DELETE FROM transfer_progress WHERE task_id = ?", (int(task_id),))
+            cursor.execute("DELETE FROM tasks WHERE id = ?", (int(task_id),))
+
+    @staticmethod
+    def _task_sync_key(name, source_path, destination_path):
+        """加载配置时匹配已有任务，保留 task id（从而保留传送历史/断点）。"""
+        def _norm(p):
+            return (p or "").strip().replace("\\", "/").rstrip("/")
+
+        return ((name or "").strip(), _norm(source_path), _norm(destination_path))
+
+    @staticmethod
+    def _normalize_duplicate_handling_import(raw):
+        s = (raw or "").strip()
+        mapping = {
+            "日期大小一致跳过": "skip_by_size_date",
+            "日期大小不一致覆盖": "overwrite_by_size_date",
+            "文件内容一致跳过，不一致覆盖": "skip_by_content",
+            "skip_by_size_date": "skip_by_size_date",
+            "overwrite_by_size_date": "overwrite_by_size_date",
+            "skip_by_content": "skip_by_content",
+            "skip": "skip_by_size_date",
+            "overwrite": "overwrite_by_size_date",
+        }
+        if s in mapping:
+            return mapping[s]
+        if s in ("skip_by_size_date", "overwrite_by_size_date", "skip_by_content"):
+            return s
+        return "skip_by_size_date"
+
+    def _parse_task_row_from_import(self, row):
+        """从配置表一行解析任务字段（支持中英文列名）。"""
+
+        def safe_int(value, default=0):
+            if pd.isna(value):
+                return default
+            try:
+                return int(value)
+            except (ValueError, TypeError):
+                return default
+
+        def safe_str(value, default=""):
+            if pd.isna(value):
+                return default
+            return str(value)
+
+        name = safe_str(row.get("任务名称", row.get("task_name", ""))).strip()
+        if not name:
+            return None
+        return {
+            "task_name": name,
+            "source_path": safe_str(row.get("源路径", row.get("source_path", ""))),
+            "destination_path": safe_str(row.get("目标路径", row.get("destination_path", ""))),
+            "file_filter": safe_str(row.get("文件过滤器", row.get("file_filter", ""))),
+            "date_filter_days": safe_int(row.get("日期过滤天数", row.get("date_filter_days", "-1")), -1),
+            "start_date": safe_str(row.get("开始日期", row.get("start_date", ""))),
+            "end_date": safe_str(row.get("结束日期", row.get("end_date", ""))),
+            "schedule_interval": safe_int(row.get("定时间隔(分钟)", row.get("schedule_interval", "0"))),
+            "cron_expression": safe_str(row.get("Cron表达式", row.get("cron_expression", ""))),
+            "is_enabled": 1
+            if safe_str(row.get("是否启用", row.get("is_enabled", "是")))
+            in ["是", "启用", "1", "True", "true"]
+            else 0,
+            "repeat_handling": self._normalize_duplicate_handling_import(
+                safe_str(row.get("重复处理", row.get("repeat_handling", "skip")))
+            ),
+            "copy_mode": safe_str(row.get("复制模式", row.get("copy_mode", "keep_structure"))),
+            "delete_source_after_transfer": safe_int(
+                row.get("传输完成后删除源文件", row.get("delete_source_after_transfer", 0)), 0
+            ),
+            "enable_realtime_monitor": safe_int(
+                row.get("启用实时文件监控", row.get("enable_realtime_monitor", 0)), 0
+            ),
+            "enable_missing_fill": safe_int(
+                row.get("启用目标路径缺失补充", row.get("enable_missing_fill", 0)), 0
+            ),
+        }
+
+    def _task_row_db_values(self, task_data):
+        return (
+            task_data["task_name"],
+            task_data["source_path"],
+            task_data["destination_path"],
+            task_data["file_filter"],
+            task_data["date_filter_days"],
+            task_data["start_date"],
+            task_data["end_date"],
+            task_data["schedule_interval"],
+            task_data["cron_expression"],
+            task_data["is_enabled"],
+            task_data["repeat_handling"],
+            task_data.get("copy_mode", "keep_structure"),
+            int(task_data.get("delete_source_after_transfer", 0) or 0),
+            int(task_data.get("enable_realtime_monitor", 0) or 0),
+            int(task_data.get("enable_missing_fill", 0) or 0),
+        )
+
+    def _upsert_task_from_import(self, cursor, task_data, pool_by_key):
+        """按同步键更新或插入；返回 (task_id, 'updated'|'inserted')。"""
+        key = self._task_sync_key(
+            task_data["task_name"],
+            task_data["source_path"],
+            task_data["destination_path"],
+        )
+        vals = self._task_row_db_values(task_data)
+        ids = pool_by_key.get(key) or []
+        if ids:
+            task_id = int(ids.pop(0))
+            cursor.execute(
+                """UPDATE tasks SET
+                    name=?, source_path=?, destination_path=?, file_filter=?, date_filter=?,
+                    start_date_filter=?, end_date_filter=?, schedule_interval=?, cron_expression=?,
+                    is_enabled=?, duplicate_handling=?, copy_mode=?,
+                    delete_source_after_transfer=?, enable_realtime_monitor=?, enable_missing_fill=?
+                   WHERE id=?""",
+                vals + (task_id,),
+            )
+            return task_id, "updated"
+        cursor.execute(
+            """INSERT INTO tasks
+                (name, source_path, destination_path, file_filter, date_filter,
+                 start_date_filter, end_date_filter, schedule_interval, cron_expression,
+                 is_enabled, duplicate_handling, copy_mode,
+                 delete_source_after_transfer, enable_realtime_monitor, enable_missing_fill)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            vals,
+        )
+        task_id = int(cursor.lastrowid)
+        cursor.execute("SELECT COALESCE(MAX(sort_order), 0) FROM tasks")
+        max_so = int(cursor.fetchone()[0] or 0)
+        cursor.execute("UPDATE tasks SET sort_order=? WHERE id=?", (max_so + 1, task_id))
+        return task_id, "inserted"
+
     def _load_tasks_from_file(self, file_path):
-        """从文件加载任务"""
+        """从文件加载任务（增量同步：保留仍存在的任务 id，仅清除被移除任务的历史/进度）。"""
         try:
-            # 根据文件扩展名选择读取方式
             file_ext = os.path.splitext(file_path)[1].lower()
-            if file_ext in ['.csv']:
-                # 从CSV文件读取
-                df = pd.read_csv(file_path, encoding='utf-8')
+            if file_ext in [".csv"]:
+                df = pd.read_csv(file_path, encoding="utf-8")
             else:
-                # 从Excel文件读取
                 df = pd.read_excel(file_path)
-            
-            # 清空数据库中的现有任务
+
             if not self.conn:
                 self.conn = connect_db()
             cursor = self.conn.cursor()
-            cursor.execute("DELETE FROM tasks")
-            self.conn.commit()
-            
-            # 添加任务到数据库（任务列表使用 QTableView + Model 刷新，不再直接写表格控件）
+
+            cursor.execute("SELECT id, name, source_path, destination_path FROM tasks")
+            pool_by_key = {}
+            all_ids = []
+            for tid, name, src, dst in cursor.fetchall():
+                all_ids.append(int(tid))
+                key = self._task_sync_key(name, src, dst)
+                pool_by_key.setdefault(key, []).append(int(tid))
+
+            imported = []
             for _, row in df.iterrows():
-                # 准备任务数据，支持中文列名映射和NaN处理
-                # 辅助函数：处理NaN值，转换为默认值
-                def safe_int(value, default=0):
-                    if pd.isna(value):
-                        return default
-                    try:
-                        return int(value)
-                    except (ValueError, TypeError):
-                        return default
-                
-                def safe_str(value, default=''):
-                    if pd.isna(value):
-                        return default
-                    return str(value)
-                
-                task_data = {
-                    'task_name': safe_str(row.get('任务名称', row.get('task_name', ''))),
-                    'source_path': safe_str(row.get('源路径', row.get('source_path', ''))),
-                    'destination_path': safe_str(row.get('目标路径', row.get('destination_path', ''))),
-                    'file_filter': safe_str(row.get('文件过滤器', row.get('file_filter', ''))),
-                    'date_filter_days': safe_int(row.get('日期过滤天数', row.get('date_filter_days', '-1')), -1),
-                    'start_date': safe_str(row.get('开始日期', row.get('start_date', ''))),
-                    'end_date': safe_str(row.get('结束日期', row.get('end_date', ''))),
-                    'schedule_interval': safe_int(row.get('定时间隔(分钟)', row.get('schedule_interval', '0'))),
-                    'cron_expression': safe_str(row.get('Cron表达式', row.get('cron_expression', ''))),
-                    'is_enabled': 1 if (safe_str(row.get('是否启用', row.get('is_enabled', '是'))) in ['是', '启用', '1', 'True', 'true']) else 0,
-                    'repeat_handling': safe_str(row.get('重复处理', row.get('repeat_handling', 'skip'))),
-                    'copy_mode': safe_str(row.get('复制模式', row.get('copy_mode', 'keep_structure'))),
-                    'delete_source_after_transfer': safe_int(row.get('传输完成后删除源文件', row.get('delete_source_after_transfer', 0)), 0),
-                    'enable_realtime_monitor': safe_int(row.get('启用实时文件监控', row.get('enable_realtime_monitor', 0)), 0),
-                    'enable_missing_fill': safe_int(row.get('启用目标路径缺失补充', row.get('enable_missing_fill', 0)), 0),
-                }
-                
-                # 保存到数据库，使用数据库中实际存在的列名
-                cursor.execute('''INSERT INTO tasks 
-                    (name, source_path, destination_path, file_filter, date_filter, 
-                    start_date_filter, end_date_filter, schedule_interval, cron_expression, is_enabled, duplicate_handling, copy_mode,
-                    delete_source_after_transfer, enable_realtime_monitor, enable_missing_fill) 
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                    (task_data['task_name'], task_data['source_path'], task_data['destination_path'],
-                    task_data['file_filter'], task_data['date_filter_days'], task_data['start_date'],
-                    task_data['end_date'], task_data['schedule_interval'], task_data['cron_expression'],
-                    task_data['is_enabled'], task_data['repeat_handling'], task_data.get('copy_mode', 'keep_structure'),
-                    task_data.get('delete_source_after_transfer', 0), task_data.get('enable_realtime_monitor', 0), task_data.get('enable_missing_fill', 0)))
+                task_data = self._parse_task_row_from_import(row)
+                if task_data:
+                    imported.append(task_data)
+
+            kept_ids = set()
+            n_updated = n_inserted = 0
+            for task_data in imported:
+                task_id, action = self._upsert_task_from_import(cursor, task_data, pool_by_key)
+                kept_ids.add(task_id)
+                if action == "updated":
+                    n_updated += 1
+                else:
+                    n_inserted += 1
+
+            n_removed = 0
+            for tid in all_ids:
+                if tid not in kept_ids:
+                    self._delete_task_related_rows(cursor, tid)
+                    n_removed += 1
+
             self.conn.commit()
-
-            # 刷新任务列表（QTableView）
             self.load_tasks()
-
-            # 重新设置调度器
             self.setup_schedulers()
+            self.log(
+                f"配置已同步：更新 {n_updated} 个、新增 {n_inserted} 个、移除 {n_removed} 个"
+                f"（仅移除的任务会清除传送历史与断点进度）"
+            )
         except Exception as e:
             logger.error(f"加载配置文件时出错: {e}", exc_info=True)
             QMessageBox.critical(self, "错误", f"加载配置文件时出错: {e}")
@@ -7754,7 +8943,7 @@ class DataTransferApp(QMainWindow):
                 self.conn = connect_db()
             cursor = self.conn.cursor()
             
-            cursor.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+            self._delete_task_related_rows(cursor, task_id)
             self.conn.commit()
             
             # 重新加载任务
@@ -7927,19 +9116,14 @@ class DataTransferApp(QMainWindow):
                 worker = TransferWorker(
                     task_id, source_path, destination_path, file_filter, 
                     date_filter_days, start_date, end_date, repeat_handling, copy_mode or "keep_structure",
-                    del_src or 0, cmp_timeout, sample_kb, debounce_ms, stable_sec
+                    del_src or 0, cmp_timeout, sample_kb, debounce_ms, stable_sec,
+                    None,
+                    **self._transfer_perf_kwargs(),
                 )
-                worker.progress.connect(self.update_task_progress)
-                worker.finished_signal.connect(self.on_task_finished)
-                worker.log_signal.connect(self.log)
-                
-                # 添加到运行中的worker列表，防止被垃圾回收
-                self.running_workers.append(worker)
-                
-                # 启动线程
-                worker.start()
-                
-                self.log(f"任务 '{task_name}' (ID: {task_id}) 已启动。")
+                if self._start_transfer_worker(worker):
+                    self.log(f"任务 '{task_name}' (ID: {task_id}) 已启动。")
+                else:
+                    self.log(f"任务 '{task_name}' (ID: {task_id}) 已加入运行队列。")
             else:
                 self.log(f"未找到任务 ID {task_id}。")
         except Exception as e:
@@ -7952,6 +9136,18 @@ class DataTransferApp(QMainWindow):
             if not task_ids:
                 QMessageBox.warning(self, "警告", "请先选择要运行的任务。")
                 return
+
+            # 当前筛选为「未上传」时，启动后进度非空会被过滤掉，看起来像任务消失
+            switched_filter = False
+            if getattr(self, "upload_status_filter", None) is not None:
+                try:
+                    if int(self.upload_status_filter.currentData()) == 0:
+                        idx = self.upload_status_filter.findData(1)
+                        if idx >= 0:
+                            self.upload_status_filter.setCurrentIndex(idx)
+                            switched_filter = True
+                except Exception:
+                    pass
 
             for task_id in task_ids:
                 try:
@@ -7970,13 +9166,17 @@ class DataTransferApp(QMainWindow):
                         if reply == QMessageBox.No:
                             continue
 
-                    if self.task_model:
-                        self.task_model.set_task_progress(task_id, "运行中...")
-                    
                     self.run_task_by_id(task_id)
                 except Exception as e:
                     self.log(f"运行任务 {task_id} 时出错: {e}")
                     continue
+
+            if switched_filter:
+                self.log(
+                    "提示：任务已开始或排队，上传状态筛选已自动切换到「上传中」；"
+                    "选「全部状态」可查看所有任务。"
+                )
+            self._filter_tasks_by_upload_status()
         except Exception as e:
             # 捕获所有异常，确保程序不会崩溃
             self.log(f"运行选中任务时出错: {e}")
@@ -8221,8 +9421,17 @@ class DataTransferApp(QMainWindow):
         """任务完成回调"""
         try:
             skip_start_next = getattr(self, "_db_maintenance_in_progress", False)
-            # 从运行中的worker列表中移除已完成的worker
-            self.running_workers = [w for w in self.running_workers if w.task_id != int(task_id)]
+            # 从运行中的worker列表中移除已完成的 worker
+            try:
+                tid_done = int(task_id)
+            except Exception:
+                tid_done = None
+            if tid_done is not None:
+                self.running_workers = [
+                    w for w in self.running_workers
+                    if not (hasattr(w, "task_id") and int(w.task_id) == tid_done)
+                ]
+            self._try_start_queued_transfer_workers()
 
             status_text = status
             if status == "completed":
@@ -8381,7 +9590,7 @@ class DataTransferApp(QMainWindow):
             # 打开注册表键
             key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE)
             # 添加开机自启项
-            winreg.SetValueEx(key, "数据传送软件", 0, winreg.REG_SZ, app_path)
+            winreg.SetValueEx(key, _AUTOSTART_REGISTRY_VALUE_NAME, 0, winreg.REG_SZ, app_path)
             # 关闭注册表键
             winreg.CloseKey(key)
             
@@ -8390,7 +9599,7 @@ class DataTransferApp(QMainWindow):
             logger.error(f"添加开机自启项失败: {e}")
             QMessageBox.warning(self, "错误", f"添加开机自启项失败: {e}")
     
-    def _remove_autostart_entry(self):
+    def _remove_autostart_entry(self, silent=False):
         """移除开机自启项"""
         try:
             import winreg
@@ -8400,7 +9609,7 @@ class DataTransferApp(QMainWindow):
             # 打开注册表键
             key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE)
             # 移除开机自启项
-            winreg.DeleteValue(key, "数据传送软件")
+            winreg.DeleteValue(key, _AUTOSTART_REGISTRY_VALUE_NAME)
             # 关闭注册表键
             winreg.CloseKey(key)
             
@@ -8410,22 +9619,27 @@ class DataTransferApp(QMainWindow):
             logger.info("开机自启项不存在，无需移除")
         except Exception as e:
             logger.error(f"移除开机自启项失败: {e}")
-            QMessageBox.warning(self, "错误", f"移除开机自启项失败: {e}")
+            if not silent:
+                QMessageBox.warning(self, "错误", f"移除开机自启项失败: {e}")
 
 
 # 主函数入口
 if __name__ == "__main__":
-    # 初始化数据库
-    init_db()
+    _bootstrap_app_environment()
 
-    # 看门狗模式：后台守护，不启动 GUI
+    # 看门狗：单实例 + 不写库（避免与主程序 init_db 争用 data_transfer.db）
     if "--watchdog" in sys.argv:
+        if not _acquire_watchdog_instance_lock():
+            sys.exit(0)
         _run_watchdog_loop()
         sys.exit(0)
 
-    # 单实例：避免看门狗/计划任务反复拉起导致多开
+    # 主程序：先单实例，再 init_db（避免第二进程启动时撞库崩溃）
     if not _acquire_single_instance_lock():
-        # 已有实例在运行，直接退出（稳定优先）
+        sys.exit(0)
+
+    if not init_db():
+        logger.error("database init failed, exiting")
         sys.exit(0)
 
     # 创建应用程序实例

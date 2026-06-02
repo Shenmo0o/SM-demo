@@ -23,6 +23,8 @@ import subprocess
 import sys
 from datetime import datetime
 
+from build_zip_util import make_release_zip
+
 
 PROJ_DIR = os.path.abspath(os.path.dirname(__file__))
 MAIN_PY = os.path.join(PROJ_DIR, "数据传送软件 (带多选和Cron定时).py")
@@ -160,8 +162,14 @@ def main() -> int:
         f.write("- watchdog.log：仅在看门狗模式/重启相关时生成\n")
         f.write("- data_transfer_app.log：默认关闭（需在 设置-其它设置 勾选后才会写入）\n\n")
         f.write("打包时间：" + datetime.now().strftime("%Y-%m-%d %H:%M:%S") + "\n")
+        f.write("\n分发：也可使用同目录 data_transfer_universal_日期.zip（解压后按上文启动）\n")
+
+    print("[5/5] create distribution zip")
+    zip_base = os.path.join(PROJ_DIR, f"data_transfer_universal_{date}")
+    zip_path = make_release_zip(release_dir, zip_base)
 
     print("[OK] release:", release_dir)
+    print("[OK] zip:", zip_path)
     return 0
 
 

@@ -4,10 +4,9 @@
 """
 单独打包 32 位（x86）
 
-输出：发布包_32位_YYYYMMDD\
- - data_transfer_x86.exe  （32 位可执行文件，纯英文名避免乱码）
- - （onedir 目录版的其它依赖文件）
- - 使用说明.txt
+输出：
+ - 发布包_32位_YYYYMMDD\  （onedir：exe + 依赖）
+ - data_transfer_x86_YYYYMMDD.zip  （推荐现场只拷贝此 zip，解压后运行）
 
 说明：
 - 32 位用 onedir 更稳（onefile 在 32 位下容易内存峰值/杀软占用导致失败）
@@ -18,6 +17,8 @@ import os
 import shutil
 import subprocess
 from datetime import datetime
+
+from build_zip_util import make_release_zip
 
 
 PROJ_DIR = os.path.abspath(os.path.dirname(__file__))
@@ -77,7 +78,7 @@ def main() -> int:
     env = os.environ.copy()
     env["PYINSTALLER_BUILD"] = "1"
 
-    print("[1/2] build x86 (onedir)")
+    print("[1/3] build x86 (onedir)")
     _run(
         ["py", "-3.7-32", "-m", "PyInstaller", "--clean", "build_exe.spec", "--noconfirm"],
         cwd=work_root,
@@ -85,7 +86,7 @@ def main() -> int:
     )
 
     # assemble release
-    print("[2/2] assemble release")
+    print("[2/3] assemble release")
     _clean_dir(release_dir)
     _ensure_dir(release_dir)
 
@@ -109,15 +110,25 @@ def main() -> int:
         print("[WARN] rename exe failed:", e)
 
     # write readme
-    with open(os.path.join(release_dir, "使用说明.txt"), "w", encoding="utf-8") as f:
-        f.write("数据传送软件 - 32位发布包（x86）\\n\\n")
-        f.write("运行：双击 data_transfer_x86.exe\\n\\n")
-        f.write("说明：\\n")
-        f.write("- 本包为 32 位版本，可在 32/64 位 Windows 上运行\\n")
-        f.write("- 该版本为目录版（onedir），请保持同目录文件完整\\n\\n")
-        f.write("打包时间：" + datetime.now().strftime("%Y-%m-%d %H:%M:%S") + "\\n")
+    readme = os.path.join(release_dir, "使用说明.txt")
+    with open(readme, "w", encoding="utf-8") as f:
+        f.write("数据传送软件 - 32位发布包（x86）\n\n")
+        f.write("推荐分发：上级目录中的 data_transfer_x86_日期.zip（只拷贝一个 zip 即可）\n\n")
+        f.write("部署步骤：\n")
+        f.write("1. 将 zip 复制到目标电脑\n")
+        f.write("2. 解压到任意目录（会得到本文件夹）\n")
+        f.write("3. 双击 data_transfer_x86.exe 运行\n\n")
+        f.write("注意：\n")
+        f.write("- 请保持本文件夹内所有文件完整，不要只复制 exe\n")
+        f.write("- 可在 32/64 位 Windows 上运行（Win7 请用本 32 位包）\n\n")
+        f.write("打包时间：" + datetime.now().strftime("%Y-%m-%d %H:%M:%S") + "\n")
+
+    print("[3/3] create distribution zip")
+    zip_base = os.path.join(PROJ_DIR, f"data_transfer_x86_{date}")
+    zip_path = make_release_zip(release_dir, zip_base)
 
     print("[OK] release:", release_dir)
+    print("[OK] zip:", zip_path)
     return 0
 
 
